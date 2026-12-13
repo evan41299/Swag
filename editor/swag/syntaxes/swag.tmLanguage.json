@@ -1,0 +1,99 @@
+{
+  "name": "Swag",
+  "scopeName": "source.swag",
+  "fileTypes": ["swag"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#calls" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.swag", "match": "//.*$" },
+        { "name": "comment.block.swag", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.swag",
+      "begin": "\"", "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.swag", "match": "\\\\." },
+        {
+          "name": "meta.interpolation.swag",
+          "begin": "\\{", "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.swag" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.swag" } },
+          "contentName": "source.swag",
+          "patterns": [ { "include": "$self" } ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.duration.swag", "match": "\\b\\d+(\\.\\d+)?(ms|min|s|h)\\b" },
+        { "name": "constant.numeric.swag", "match": "\\b\\d+(\\.\\d+)?f?\\b" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "async void name( / int name( / auto name(",
+          "match": "(?i)^\\s*(async\\s+)?(void|auto|var|int|float|bool|string|color|[A-Za-z_]\\w*)\\s+([A-Za-z_]\\w*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "storage.modifier.swag" },
+            "2": { "name": "storage.type.swag" },
+            "3": { "name": "entity.name.function.swag" }
+          }
+        },
+        {
+          "match": "(?i)\\b(spell)\\s+([A-Za-z_]\\w*)",
+          "captures": { "1": { "name": "keyword.declaration.spell.swag" }, "2": { "name": "entity.name.function.swag" } }
+        },
+        {
+          "match": "(?i)\\b(enum|struct)\\s+([A-Za-z_]\\w*)",
+          "captures": { "1": { "name": "keyword.declaration.enum.swag" }, "2": { "name": "entity.name.type.enum.swag" } }
+        },
+        {
+          "comment": "Name is / Names are at the start of a line: assignment",
+          "match": "(?i)^\\s*([A-Za-z_]\\w*)\\s+(is|are)\\b",
+          "captures": { "1": { "name": "variable.other.swag" }, "2": { "name": "keyword.operator.assignment.swag" } }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.swag", "match": "(?i)\\b(if|else|while|foreach|in|return|then|do|when|on|await|import|include|as|repeat|break|continue)\\b" },
+        { "name": "keyword.operator.word.swag", "match": "(?i)\\b(and|or|not|is|are)\\b" },
+        { "name": "storage.modifier.swag", "match": "(?i)\\b(async)\\b" },
+        { "name": "storage.type.swag", "match": "(?i)\\b(void|auto|var|int|float|bool|string|color|fn|function)\\b" },
+        { "name": "constant.language.swag", "match": "(?i)\\b(true|false|null)\\b" },
+        { "name": "support.constant.event.swag", "match": "(?i)(?<=\\b(?:when|on|await)\\s)(begin|tick)\\b" },
+        { "name": "variable.language.swag", "match": "(?i)\\b(me)\\b" },
+        { "name": "support.function.builtin.swag", "match": "(?i)\\b(print|random|wait|assert|find|isValid|add|remove|count|deltaTime|abs|min|max|clamp|round|floor|ceil|sqrt|pow|lerp|copy)\\b" }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "comment": "x.method",
+          "match": "(?<=\\.)\\s*([A-Za-z_]\\w*)",
+          "captures": { "1": { "name": "entity.name.function.member.swag" } }
+        },
+        {
+          "match": "\\b([A-Za-z_]\\w*)\\s*(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.call.swag" } }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.swag", "match": "\\?\\?|\\?\\.|\\+\\+|--|[-+*/%]=|==|!=|<=|>=|&&|\\|\\||[-+*/%<>!?:=]" }
+      ]
+    }
+  }
+}

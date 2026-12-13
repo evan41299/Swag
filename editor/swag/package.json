@@ -1,0 +1,35 @@
+{
+  "name": "swag",
+  "displayName": "Swag",
+  "description": "Syntax coloring for Swag (.swag)",
+  "version": "0.4.0",
+  "publisher": "swag",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "swag",
+        "aliases": [
+          "Swag",
+          "swag"
+        ],
+        "extensions": [
+          ".swag"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "swag",
+        "scopeName": "source.swag",
+        "path": "./syntaxes/swag.tmLanguage.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+// A library book: functions, structs and enums only (no devices by name - a library takes them as parameters).
+enum Health {Thriving, Okay, Wilting}
+
+struct Plant
+    string name
+    float water = 1.0
+    int[] leaves
+
+void dry(Plant p, float amount = 0.1)
+    p.water = clamp(p.water - amount, 0.0, 1.0)
+
+Health health(Plant p)
+    if p.water > 0.6 then return Health.Thriving
+    if p.water > 0.3 then return Health.Okay
+    return Health.Wilting
+
+// private helper: only this file can use it
+float _percent(float x)
+    return round(x * 100)
+
+string report(Plant p)
+    return "{p.name}: {_percent(p.water)}% water, {health(p)}"
+

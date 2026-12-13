@@ -1,0 +1,55 @@
+// Swag feature tour: math, structs, libraries, begin/tick.
+// Needs Scripts/lib/garden.swag next to it. No devices required (see lamp_test.swag for those).
+
+import lib.garden            // garden.Plant, garden.report...
+include "lib/garden"         // ...and the same names directly: Plant, report
+
+print "== math"
+print(abs(-3), min(4, 2, 9), max([1, 7, 3]), clamp(15, 0, 10))
+print(round(2.5), floor(2.9), ceil(2.1), sqrt(16), pow(2, 10))
+print(lerp(0, 10, 0.25))
+
+print "== structs"
+struct Point { int x; int y }
+a is Point(1, 2)
+b is a                       // shared: same Point
+b.x = 10
+print "a is {a} (changed through b)"
+c is copy(a)                 // separate
+c.x = 99
+print "a is still {a}, c is {c}"
+print(Point(1, 2) == Point(1, 2), a == c)
+p is Point()                 // every field gets its default
+p.y += 5
+print p
+
+print "== libraries"
+fern is garden.Plant("fern")
+ivy is Plant("ivy", 0.4)     // from the include
+fern.leaves.add 3
+fern.dry 0.5                 // dot-call: dry(fern, 0.5)
+print report(fern)
+print garden.report(ivy)
+print fern
+
+print "== begin and tick"
+frames is 0
+on begin
+    print "begin: runs once, after the code above"
+
+when tick
+    frames++
+    fern.dry(deltaTime * 0.05)
+    if frames == 1 then print "first tick, dt = {deltaTime}"
+    if frames == 60 then print "60 ticks later: {report(fern)}"
+
+on begin
+    await tick
+    print "await tick: resumed on the next frame"
+
+// Uncomment these one at a time - each should give a clear error:
+// p.z = 1                   // Point has no field 'z'
+// print fern.nmae           // did you mean 'name'?
+// garden._percent(0.5)      // private to /lib/garden.swag
+// print sqrt(-1)            // sqrt can't take a negative number
+// import lib.nope           // can't find the library

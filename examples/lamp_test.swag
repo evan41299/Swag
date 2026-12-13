@@ -1,0 +1,21 @@
+// Device features: needs a BP_Lamp named `lamp` in the level (SwagToggleable + SwagDimmable).
+import lib.garden
+
+lamp.level = 2               // SetLevel(2)
+lamp.level += 1              // GetLevel, then SetLevel(3)
+print "lamp level is {lamp.level}"
+
+plant is garden.Plant("basil")   // garden = the library, Plant = its struct, "basil" = the first field (name)
+
+when lamp.toggled
+    print "toggled! on = {lamp.isOn}"
+
+when tick
+    plant.dry(deltaTime * 0.1)               // dot-call finds garden.dry
+    lamp.level = lerp(0, 5, plant.water)     // the lamp dims as the plant dries out
+
+on begin
+    foreach i in [1, 2, 3]
+        lamp.toggle
+        wait 500ms
+    print garden.report(plant)

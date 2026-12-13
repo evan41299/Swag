@@ -1,0 +1,5 @@
+build/
+cmake-build-*/
+.idea/workspace.xml
+tests/swagtest
+tests/swagbench
