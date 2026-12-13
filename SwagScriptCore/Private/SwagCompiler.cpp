@@ -1099,7 +1099,7 @@ private:
 			SystemHandler(W);
 			return;
 		}
-		if (!IsDeviceName(W.Device))
+		if (FName(*W.Device) != SwagEvents::MeDevice && !IsDeviceName(W.Device)) // `me` is bound when the program runs
 		{
 			TArray<FName> Devices;
 			Schema.DeviceNames(Devices);

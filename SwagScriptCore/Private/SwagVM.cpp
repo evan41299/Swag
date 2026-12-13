@@ -131,10 +131,11 @@ FSwagRunner::FFiber& FSwagRunner::StartHandler(int32 Index)
 
 void FSwagRunner::Emit(FName Device, FName Event)
 {
+	const bool bIsMe = Me.Type == FSwagValue::EType::Device && Me.GetName() == Device;
 	for (int32 i = 0; i < Program->Handlers.Num(); ++i)
 	{
 		const FSwagHandler& H = Program->Handlers[i];
-		if (H.Device == Device && H.Event == Event) StartHandler(i);
+		if (H.Event == Event && (H.Device == Device || (bIsMe && H.Device == SwagEvents::MeDevice))) StartHandler(i);
 	}
 	auto Wake = [&](FFiber& F)
 	{

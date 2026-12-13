@@ -1249,6 +1249,36 @@ print spell
 )", 1);
 	Expect(Contains(R, "print: fireball"), "'spell' is an ordinary name");
 
+	// when me.event: handlers on the runner's own device (engine scripts attached to many entities)
+	{
+		std::vector<std::string> M = Run("when me.event", R"(
+when me.toggled
+    print "me toggled"
+lamp.toggle
+)", 3, false, FSwagRunInputs{ {}, FSwagValue::MakeDevice(FName("lamp")) });
+		Expect(Contains(M, "print: me toggled"), "when me.event fires for the runner's own device");
+
+		M = Run("when me.event other device", R"(
+when me.toggled
+    print "wrong device"
+lamp.toggle
+)", 3, false, FSwagRunInputs{ {}, FSwagValue::MakeDevice(FName("door")) });
+		Expect(!Contains(M, "print: wrong device"), "when me.event ignores other devices");
+
+		M = Run("when me.event without me", R"(
+when me.toggled
+    print "no me"
+lamp.toggle
+)");
+		Expect(!Contains(M, "print: no me") && !Contains(M, "error"), "when me.event compiles and stays quiet with no me");
+
+		M = Run("when me bad syntax", R"(
+when me
+    print "x"
+)");
+		Expect(Contains(M, "Expected '.' and an event after 'me'"), "when me without an event is a clear error");
+	}
+
 	printf("\n%s: %d failure(s)\n", Failures ? "FAILED" : "PASSED", Failures);
 	return Failures ? 1 : 0;
 }

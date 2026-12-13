@@ -4,15 +4,12 @@ A small, beginner-friendly scripting language for games: a lexer, parser, compil
 fiber VM in about 8,000 lines of C++20, with no dependencies.
 
 ```
-lamp.level = 2
+when tick
+    me.turn(90 * deltaTime)
 
-when lamp.toggled
-    print "toggled! on = {lamp.isOn}"
-
-on begin
-    foreach i in [1, 2, 3]
-        lamp.toggle
-        wait 500ms
+when me.hit
+    print "ouch, {me.lastHit}"
+    me.destroy
 ```
 
 The core knows nothing about any engine. A game describes its **devices** (things scripts can talk to)

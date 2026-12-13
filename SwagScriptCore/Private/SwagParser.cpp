@@ -486,6 +486,16 @@ private:
 	FSwagStmtPtr WhenStatement()
 	{
 		auto Node = MakeUnique<FSwagWhenStmt>(Advance().Span);
+		if (Check(ESwagTok::Me)) // when me.hit: an event of whichever device runs this program (FSwagRunInputs::Me)
+		{
+			Node->DeviceSpan = Advance().Span;
+			Node->Device = TEXT("me"); // SwagEvents::MeDevice (the parser doesn't depend on the compiler)
+			Expect(ESwagTok::Dot, TEXT("Expected '.' and an event after 'me', like: when me.hit"));
+			Node->Event = Expect(ESwagTok::Ident, TEXT("Expected an event name after '.'")).Text;
+			if (bPanic) return nullptr;
+			Node->Body = Body(false);
+			return MoveTemp(Node);
+		}
 		const FSwagToken& First = Expect(ESwagTok::Ident, TEXT("Expected an event, like: when tick, on begin or when lamp.toggled"));
 		Node->DeviceSpan = First.Span;
 		if (Match(ESwagTok::Dot))

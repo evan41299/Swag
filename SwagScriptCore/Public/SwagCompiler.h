@@ -76,6 +76,8 @@ namespace SwagEvents
 {
 	inline const FName Begin(TEXT("begin"));
 	inline const FName Tick(TEXT("tick"));
+	/** FSwagHandler::Device for `when me.event`: matches the runner's `me` device at Emit time. */
+	inline const FName MeDevice(TEXT("me"));
 }
 
 struct FSwagHandler

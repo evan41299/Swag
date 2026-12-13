@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`when me.event`**: a handler on the device running the program (`FSwagRunInputs::Me`), so one script
+  can be attached to many entities. Stored as device `SwagEvents::MeDevice` ("me"); `FSwagRunner::Emit`
+  matches it against the runner's `me`. `await me.event` is not supported yet.
+
 ## v5
 
 Baseline, extracted from the Unreal SwagScript plugin (`Swag-full-v5`): portability layer
