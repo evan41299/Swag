@@ -119,6 +119,18 @@ FSwagRunner::FSwagRunner(TSharedRef<const FSwagProgram> InProgram, const FSwagRu
 	Main.Stack.SetNum(Program->MainFrameSize);
 }
 
+bool FSwagRunner::SetArg(FName Name, const FSwagValue& Value)
+{
+	for (const FSwagArgSpec& Arg : Program->Args)
+	{
+		if (Arg.Name != Name) continue;
+		if (Value.Type != Arg.Default.Type) return false;
+		Globals[Arg.Global] = Value;
+		return true;
+	}
+	return false;
+}
+
 FSwagRunner::FFiber& FSwagRunner::StartHandler(int32 Index)
 {
 	const FSwagHandler& H = Program->Handlers[Index];

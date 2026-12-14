@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`FSwagRunner::SetArg`**: change a running program's arg (live tuning from an editor's inspector).
 - **`this`** is a synonym for `me` (same token in the lexer): `print this`, `when this.hit`.
 - **`when me.event`**: a handler on the device running the program (`FSwagRunInputs::Me`), so one script
   can be attached to many entities. Stored as device `SwagEvents::MeDevice` ("me"); `FSwagRunner::Emit`

@@ -160,6 +160,13 @@ public:
 	/** Starts `when Device.Event` handlers and wakes fibers waiting in `await Device.Event`. Safe to call from inside a host call. */
 	void Emit(FName Device, FName Event);
 
+	/**
+	 * Gives a running program's arg a new value now (live tuning, e.g. an editor's inspector during play).
+	 * Value must already be the arg's type (Default's); a host converts its own values, SwagArgs converts words.
+	 * False, changing nothing, if there's no such arg or the type differs.
+	 */
+	bool SetArg(FName Name, const FSwagValue& Value);
+
 	bool HasFailed() const { return bFailed; }
 	int32 NumFibers() const { return Fibers.Num() + Pending.Num(); }
 

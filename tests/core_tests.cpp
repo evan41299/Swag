@@ -1213,6 +1213,8 @@ show()
 			FSwagRunner Runner(C.Program.ToSharedRef(), FSwagRunnerLimits(), In);
 			Runner.Tick(0.1, 2000, Room);
 			Expect(Contains(Room.Log, "print: b 7 m wild s 2.5"), "bound args reach the program (named ones skip their place)");
+			Expect(Runner.SetArg(FName("speed"), FSwagValue::MakeFloat(9.5)) && !Runner.SetArg(FName("speed"), FSwagValue::MakeInt(9))
+				&& !Runner.SetArg(FName("nope"), FSwagValue::MakeInt(1)), "SetArg: right type only, known args only");
 
 			Expect(!Bind({ "bright" }, Values, Err) && Err == FString("'brightness' should be a whole number, like 5, but got \"bright\""), "wrong type: " + Err.S);
 			Expect(!Bind({ "1", "a", "2", "yes", "blue", "extra" }, Values, Err) && Err.StartsWith("Too many args - it takes 5"), "too many: " + Err.S);
