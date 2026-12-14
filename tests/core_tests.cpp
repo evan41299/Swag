@@ -1249,6 +1249,25 @@ print spell
 )", 1);
 	Expect(Contains(R, "print: fireball"), "'spell' is an ordinary name");
 
+	// `this` is a synonym for `me`
+	{
+		std::vector<std::string> T = Run("this == me", R"(
+print "{this}"
+if this is me then print "same device"
+when this.toggled
+    print "this toggled"
+lamp.toggle
+)", 3, false, FSwagRunInputs{ {}, FSwagValue::MakeDevice(FName("lamp")) });
+		Expect(Contains(T, "print: lamp"), "this reads as the runner's device");
+		Expect(Contains(T, "print: same device"), "this and me compare equal");
+		Expect(Contains(T, "print: this toggled"), "when this.event works like when me.event");
+
+		T = Run("This is case-insensitive", R"(
+print "{THIS}"
+)", 3, false, FSwagRunInputs{ {}, FSwagValue::MakeDevice(FName("lamp")) });
+		Expect(Contains(T, "print: lamp"), "THIS works too (keywords are case-insensitive)");
+	}
+
 	// when me.event: handlers on the runner's own device (engine scripts attached to many entities)
 	{
 		std::vector<std::string> M = Run("when me.event", R"(

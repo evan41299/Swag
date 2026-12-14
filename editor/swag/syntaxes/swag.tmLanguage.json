@@ -73,7 +73,7 @@
         { "name": "storage.type.swag", "match": "(?i)\\b(void|auto|var|int|float|bool|string|color|fn|function)\\b" },
         { "name": "constant.language.swag", "match": "(?i)\\b(true|false|null)\\b" },
         { "name": "support.constant.event.swag", "match": "(?i)(?<=\\b(?:when|on|await)\\s)(begin|tick)\\b" },
-        { "name": "variable.language.swag", "match": "(?i)\\b(me)\\b" },
+        { "name": "variable.language.swag", "match": "(?i)\\b(me|this)\\b" },
         { "name": "support.function.builtin.swag", "match": "(?i)\\b(print|random|wait|assert|find|isValid|add|remove|count|deltaTime|abs|min|max|clamp|round|floor|ceil|sqrt|pow|lerp|copy)\\b" }
       ]
     },

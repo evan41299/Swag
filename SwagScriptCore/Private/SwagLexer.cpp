@@ -11,6 +11,7 @@ const TMap<FString, ESwagTok>& Keywords()
 		{ TEXT("in"), ESwagTok::In },           { TEXT("return"), ESwagTok::Return },
 		{ TEXT("true"), ESwagTok::True },       { TEXT("false"), ESwagTok::False },
 		{ TEXT("null"), ESwagTok::Null },       { TEXT("me"), ESwagTok::Me },
+		{ TEXT("this"), ESwagTok::Me }, // `this` and `me` are the same: the device running the program
 		{ TEXT("and"), ESwagTok::And },         { TEXT("or"), ESwagTok::Or },
 		{ TEXT("not"), ESwagTok::Bang },        { TEXT("is"), ESwagTok::Is },
 		{ TEXT("are"), ESwagTok::Are },         { TEXT("then"), ESwagTok::Then },
