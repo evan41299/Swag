@@ -41,6 +41,8 @@ An engine without reflection fills an `FSwagNativeDevices` table (`SwagBindings.
 - `Emit(Device, Event)` starts `when device.event` handlers and wakes `await`s.
 - `GetActiveLines` says which line each fiber is on (for a running-line highlight).
 - `SetStepLines(true)` runs one source line per fiber per `Tick` (slow motion, stepping).
+- A device call can hand back a collection: inside `CallMethod`, `SwagHeap::NewArray(items)` and
+  `SwagHeap::NewMap(pairs)` build one on the calling program's heap (`SwagMap::Set/Find` edit a map).
 
 ## How it runs
 

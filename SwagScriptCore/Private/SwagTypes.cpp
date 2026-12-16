@@ -144,6 +144,7 @@ bool FSwagValue::EqualsDepth(const FSwagValue& Other, int32 Depth) const
 	case EType::String: return StrRep == Other.StrRep || StrRep->Text.Equals(Other.StrRep->Text, ESearchCase::CaseSensitive);
 	case EType::Device: return NameIds[0] == Other.NameIds[0]; // interned: same id = same name
 	case EType::Array:  return Array == Other.Array;
+	case EType::Map:    return Array == Other.Array;
 	case EType::Enum:   return NameIds[0] == Other.NameIds[0] && NameIds[1] == Other.NameIds[1];
 	case EType::Color:  return I == Other.I;
 	case EType::Struct:
@@ -184,6 +185,21 @@ FString FSwagValue::ToStringDepth(int32 Depth) const
 			? FString::Printf(TEXT("rgb(%d, %d, %d)"), R, G, Bl)
 			: FString::Printf(TEXT("rgb(%d, %d, %d, %d)"), R, G, Bl, A);
 	}
+	case EType::Map:
+	{
+		if (!Array || Array->Items.IsEmpty()) return TEXT("[:]");
+		if (Depth > 3) return TEXT("[...]");
+		FString Out = TEXT("[");
+		for (int32 i = 0; i < SwagMap::Num(*Array); ++i)
+		{
+			if (i > 0) Out += TEXT(", ");
+			const FSwagValue& Key = SwagMap::KeyAt(*Array, i);
+			Out += Key.Type == EType::String ? TEXT("\"") + Key.ToStringDepth(Depth + 1) + TEXT("\"") : Key.ToStringDepth(Depth + 1);
+			Out += TEXT(": ");
+			Out += SwagMap::ValueAt(*Array, i).ToStringDepth(Depth + 1);
+		}
+		return Out + TEXT("]");
+	}
 	case EType::Array:
 	{
 		if (!Array) return TEXT("[]");
@@ -223,6 +239,7 @@ const TCHAR* FSwagValue::TypeName() const
 	case EType::String: return TEXT("string");
 	case EType::Device: return TEXT("device");
 	case EType::Array:  return TEXT("array");
+	case EType::Map:    return TEXT("map");
 	case EType::Enum:   return TEXT("enum value");
 	case EType::Struct: return TEXT("struct");
 	case EType::Color:  return TEXT("color");
@@ -237,6 +254,7 @@ FString FSwagValue::Described() const
 	case EType::Null:  return TEXT("null");
 	case EType::Int:   return TEXT("an int");
 	case EType::Array: return TEXT("an array");
+	case EType::Map:   return TEXT("a map");
 	case EType::Enum:  return TEXT("an enum value");
 	case EType::Struct:
 	{
@@ -247,4 +265,97 @@ FString FSwagValue::Described() const
 	}
 	default:           return FString(TEXT("a ")) + TypeName();
 	}
+}
+
+// ---- maps --------------------------------------------------------------------------
+
+namespace
+{
+	uint64 MixHash(uint64 X)
+	{
+		X ^= X >> 33; X *= 0xff51afd7ed558ccdULL; X ^= X >> 33; X *= 0xc4ceb9fe1a85ec53ULL; X ^= X >> 33;
+		return X;
+	}
+
+	uint64 KeyHash(const FSwagValue& Key)
+	{
+		using EType = FSwagValue::EType;
+		switch (Key.Type)
+		{
+		case EType::Int:    return MixHash(static_cast<uint64>(Key.I));
+		case EType::Bool:   return Key.B ? 0x9e3779b97f4a7c15ULL : 0x7f4a7c159e3779b9ULL;
+		case EType::Device: return MixHash(0xd1ceULL << 40 ^ Key.NameIds[0]);
+		case EType::Enum:   return MixHash(static_cast<uint64>(Key.NameIds[1]) << 32 | Key.NameIds[0]);
+		case EType::String:
+		{
+			uint64 H = 1469598103934665603ULL; // FNV-1a over the characters
+			const FString& Text = Key.GetString();
+			const TCHAR* Chars = *Text;
+			for (int32 i = 0; i < Text.Len(); ++i) { H ^= static_cast<uint64>(Chars[i]); H *= 1099511628211ULL; }
+			return H;
+		}
+		default:            return 0;
+		}
+	}
+
+	/** Same key: same type (1 and true are different keys) and same value. */
+	bool SameKey(const FSwagValue& A, const FSwagValue& B) { return A.Type == B.Type && A.Equals(B); }
+
+	/** The slot holding Key's pair, or the empty slot where it would go. Slots must not be empty. */
+	int32 Probe(const FSwagArray& Map, const FSwagValue& Key)
+	{
+		const int32 Mask = Map.Slots.Num() - 1;
+		int32 S = static_cast<int32>(KeyHash(Key) & static_cast<uint64>(Mask));
+		while (Map.Slots[S] != -1 && !SameKey(Map.Items[Map.Slots[S] * 2], Key)) S = (S + 1) & Mask;
+		return S;
+	}
+}
+
+bool SwagMap::IsKey(const FSwagValue& Key)
+{
+	using EType = FSwagValue::EType;
+	return Key.Type == EType::String || Key.Type == EType::Int || Key.Type == EType::Bool || Key.Type == EType::Enum || Key.Type == EType::Device;
+}
+
+void SwagMap::Reindex(FSwagArray& Map)
+{
+	int32 Size = 8;
+	while (Size < Num(Map) * 2) Size *= 2;
+	Map.Slots.Reset();
+	Map.Slots.SetNum(Size);
+	for (int32& Slot : Map.Slots) Slot = -1;
+	for (int32 Pair = 0; Pair < Num(Map); ++Pair) Map.Slots[Probe(Map, KeyAt(Map, Pair))] = Pair;
+}
+
+const FSwagValue* SwagMap::Find(const FSwagArray& Map, const FSwagValue& Key)
+{
+	if (Map.Slots.IsEmpty()) return nullptr;
+	const int32 Pair = Map.Slots[Probe(Map, Key)];
+	return Pair == -1 ? nullptr : &Map.Items[Pair * 2 + 1];
+}
+
+bool SwagMap::Set(FSwagArray& Map, const FSwagValue& Key, const FSwagValue& Value)
+{
+	if (Map.Slots.IsEmpty()) Reindex(Map);
+	const int32 S = Probe(Map, Key);
+	if (Map.Slots[S] != -1)
+	{
+		Map.Items[Map.Slots[S] * 2 + 1] = Value;
+		return false;
+	}
+	Map.Items.Add(Key);
+	Map.Items.Add(Value);
+	if (Num(Map) * 2 > Map.Slots.Num()) Reindex(Map); // keep at most half full: probes stay short
+	else Map.Slots[S] = Num(Map) - 1;
+	return true;
+}
+
+bool SwagMap::Remove(FSwagArray& Map, const FSwagValue& Key)
+{
+	if (Map.Slots.IsEmpty()) return false;
+	const int32 Pair = Map.Slots[Probe(Map, Key)];
+	if (Pair == -1) return false;
+	Map.Items.RemoveAt(Pair * 2, 2); // the rest keep their order...
+	Reindex(Map);                    // ...and move down a place: rebuild the index
+	return true;
 }

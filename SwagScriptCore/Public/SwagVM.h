@@ -134,6 +134,20 @@ namespace SwagArgs
 }
 
 /**
+ * Building arrays and maps inside a host call (ISwagHost::CallMethod), so a device function can hand a
+ * script a collection: `foreach p in world.players`. They go on the calling program's heap and stay alive
+ * until the call returns - after that, only if the script holds on to them (the result, a field...).
+ * Outside a host call they return null.
+ */
+namespace SwagHeap
+{
+	SWAGSCRIPTCORE_API bool InHostCall();
+	SWAGSCRIPTCORE_API FSwagValue NewArray(TArray<FSwagValue> Items);
+	/** Keys and values alternate: k, v, k, v... Keys must be SwagMap::IsKey; null values are skipped; a repeated key: the last wins. */
+	SWAGSCRIPTCORE_API FSwagValue NewMap(TArray<FSwagValue> Pairs = TArray<FSwagValue>());
+}
+
+/**
  * Runs one program: a main fiber, plus one fiber per triggered `when` handler.
  * Single-threaded and cooperative: fibers switch only at wait / await / the end of the frame's instruction
  * budget, so code between two waits is never interrupted by another fiber.
@@ -190,7 +204,12 @@ public:
 	bool IsSteppingLines() const { return bStepLines; }
 	int32 HeapCellsInUse() const { return HeapCells; }
 
+	/** SwagHeap's allocator: pinned until the host call returns; null when the heap is full (the call then fails with "Out of memory"). */
+	FSwagArray* HostAlloc(TArray<FSwagValue>&& Items);
+
 private:
+	/** Host.CallMethod with this runner as SwagHeap's target; false (Error set) on failure. */
+	bool CallHost(ISwagHost& Host, FName Device, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Error);
 	struct FFrame
 	{
 		int32 ReturnPc;
@@ -233,6 +252,10 @@ private:
 	const FString& RegionAt(int32 Pc) const;
 	FSwagArray* NewArray(TArray<FSwagValue>&& Items, FFiber& F, const FSwagInstr& I, ISwagHost& Host);
 	void CollectGarbage(const TArray<FSwagValue>* ExtraRoots = nullptr);
+	/** Counts Cells more heap values (collecting first if needed); false (and the fiber fails) when there's no room. */
+	bool Reserve(int32 Cells, FFiber& F, const FSwagInstr& I, ISwagHost& Host);
+	bool MapKeyOk(const FSwagValue& Key, FFiber& F, const FSwagInstr& I, ISwagHost& Host);
+	static void MapColumn(const FSwagArray& Map, int32 Column, TArray<FSwagValue>& Out); // 0: keys, 1: values
 
 	TSharedRef<const FSwagProgram> Program;
 	FSwagRunnerLimits Limits;
@@ -242,6 +265,8 @@ private:
 	TArray<FFiber> Pending;                  // spawned mid-tick; merged next tick so Fibers never reallocates under a running fiber
 	TArray<TUniquePtr<FSwagArray>> Heap;     // every array; unreachable ones are freed between ticks
 	int32 HeapCells = 0;
+	TArray<FSwagValue> HostPins;             // collections a host call made: roots until it returns
+	bool bHostOutOfMemory = false;
 	double Now = 0.0;
 	double LastDelta = 0.0;
 	int64 Frame = 0;

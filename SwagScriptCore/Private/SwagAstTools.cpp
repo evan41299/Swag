@@ -108,7 +108,7 @@ public:
 		case ESwagStmt::Foreach:
 		{
 			const FSwagForeachStmt& F = SwagCast<FSwagForeachStmt>(*S);
-			Line(D, FString::Printf(TEXT("foreach %s in"), *F.Var));
+			Line(D, F.ValueVar.IsEmpty() ? FString::Printf(TEXT("foreach %s in"), *F.Var) : FString::Printf(TEXT("foreach %s, %s in"), *F.Var, *F.ValueVar));
 			Expr(F.Items.Get(), D + 1);
 			Stmt(F.Body.Get(), D + 1);
 			break;
@@ -269,6 +269,17 @@ private:
 			Line(D, TEXT("array"));
 			for (const FSwagExprPtr& Item : SwagCast<FSwagArrayExpr>(*E).Items) Expr(Item.Get(), D + 1);
 			break;
+		case ESwagExpr::Map:
+		{
+			const FSwagMapExpr& M = SwagCast<FSwagMapExpr>(*E);
+			Line(D, TEXT("map"));
+			for (int32 i = 0; i < M.Keys.Num(); ++i)
+			{
+				Expr(M.Keys[i].Get(), D + 1);
+				Expr(M.Values[i].Get(), D + 2);
+			}
+			break;
+		}
 		}
 	}
 };

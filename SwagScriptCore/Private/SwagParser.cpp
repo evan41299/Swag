@@ -163,11 +163,22 @@ private:
 
 	// ---- declarations lookahead ---------------------------------------------
 
-	/** Type := Ident ('[' ']')*. Returns the index after it, or INDEX_NONE. */
+	static bool IsMapWord(const FString& Name) { return Name.Equals(TEXT("map"), ESearchCase::IgnoreCase); }
+
+	/** Type := Ident ('<' Type ',' Type '>')? ('[' ']')*. Returns the index after it, or INDEX_NONE. bOutArray: an array or map type. */
 	int32 ScanType(int32 At, bool& bOutArray) const
 	{
 		bOutArray = false;
 		if (Tok(At).Kind != ESwagTok::Ident) return INDEX_NONE;
+		if (IsMapWord(Tok(At).Text) && Tok(At + 1).Kind == ESwagTok::Lt)
+		{
+			bool bInner = false;
+			At = ScanType(At + 2, bInner);
+			if (At == INDEX_NONE || Tok(At).Kind != ESwagTok::Comma) return INDEX_NONE;
+			At = ScanType(At + 1, bInner);
+			if (At == INDEX_NONE || Tok(At).Kind != ESwagTok::Gt) return INDEX_NONE;
+			bOutArray = true;
+		}
 		++At;
 		while (Tok(At).Kind == ESwagTok::LBracket && !Tok(At).bSpaceBefore && Tok(At + 1).Kind == ESwagTok::RBracket)
 		{
@@ -211,6 +222,13 @@ private:
 	{
 		FSwagTypeRef Type;
 		Type.Name = Expect(ESwagTok::Ident, TEXT("Expected a type name")).Text;
+		if (IsMapWord(Type.Name) && Match(ESwagTok::Lt))
+		{
+			Type.Key = MakeShared<FSwagTypeRef>(ParseType());
+			Expect(ESwagTok::Comma, TEXT("Expected ',' between the key and value types, like: map<string, int>"));
+			Type.Value = MakeShared<FSwagTypeRef>(ParseType());
+			Expect(ESwagTok::Gt, TEXT("Expected '>' to close the map type, like: map<string, int>"));
+		}
 		while (Check(ESwagTok::LBracket) && !Peek().bSpaceBefore && Peek(1).Kind == ESwagTok::RBracket)
 		{
 			Advance();
@@ -409,15 +427,37 @@ private:
 		return MoveTemp(Node);
 	}
 
+	/** ["gold": 10, "wood": 3]: the first key has been read, and its ':'. */
+	FSwagExprPtr MapLiteral(const FSwagSpan& Span, FSwagExprPtr FirstKey)
+	{
+		auto E = MakeUnique<FSwagMapExpr>(Span);
+		E->Keys.Add(MoveTemp(FirstKey));
+		E->Values.Add(NestedExpression());
+		while (!bPanic && Match(ESwagTok::Comma))
+		{
+			E->Keys.Add(NestedExpression());
+			Expect(ESwagTok::Colon, TEXT("Expected ':' after the key - every entry is key: value, like: [\"gold\": 10]"));
+			E->Values.Add(NestedExpression());
+		}
+		Expect(ESwagTok::RBracket, TEXT("Expected ']' to close the map"));
+		return MoveTemp(E);
+	}
+
 	FSwagStmtPtr ForeachStatement()
 	{
 		auto Node = MakeUnique<FSwagForeachStmt>(Advance().Span);
-		// foreach (target in targets) / foreach target in targets / foreach (Agent a in agents)
+		// foreach (target in targets) / foreach target in targets / foreach (Agent a in agents) / foreach name, count in stock
 		const bool bParen = Check(ESwagTok::LParen)
-			&& (Peek(2).Kind == ESwagTok::In || Peek(3).Kind == ESwagTok::In);
+			&& (Peek(2).Kind == ESwagTok::In || Peek(3).Kind == ESwagTok::In || Peek(4).Kind == ESwagTok::In);
 		if (bParen) Advance();
-		if (Peek(1).Kind == ESwagTok::Ident || Peek(1).Kind == ESwagTok::LBracket) Node->VarType = ParseType();
+		bool bCompound = false;
+		const int32 AfterType = ScanType(Cur, bCompound);
+		if (AfterType != INDEX_NONE && Tok(AfterType).Kind == ESwagTok::Ident) Node->VarType = ParseType(); // foreach Agent a in agents
 		Node->Var = Expect(ESwagTok::Ident, TEXT("Expected a name for each item, like: foreach light in lights")).Text;
+		if (Match(ESwagTok::Comma))
+		{
+			Node->ValueVar = Expect(ESwagTok::Ident, TEXT("Expected a second name, like: foreach name, count in stock")).Text;
+		}
 		Expect(ESwagTok::In, TEXT("Expected `in`, like: foreach light in lights"));
 		Node->Items = Expression();
 		if (bParen) Expect(ESwagTok::RParen, TEXT("Expected ')' to close the foreach"));
@@ -535,8 +575,9 @@ private:
 			if (Match(ESwagTok::Comma) || Match(ESwagTok::Semicolon) || Match(ESwagTok::Newline)) continue;
 			FSwagField Field;
 			Field.Span = Peek().Span;
-			if (Check(ESwagTok::Ident) && Peek(1).Kind == ESwagTok::Ident) Field.Type = ParseType();          // int x
-			else if (Check(ESwagTok::Ident) && Peek(1).Kind == ESwagTok::LBracket) Field.Type = ParseType();  // int[] xs
+			bool bCompound = false;
+			const int32 AfterType = ScanType(Cur, bCompound);
+			if (AfterType != INDEX_NONE && Tok(AfterType).Kind == ESwagTok::Ident) Field.Type = ParseType(); // int x / int[] xs / map<string, int> stock
 			Field.Name = Expect(ESwagTok::Ident, TEXT("Expected a field, like: int x or name")).Text;
 			if (bPanic) return nullptr;
 			if (Match(ESwagTok::Eq)) Field.Default = Expression();
@@ -854,10 +895,19 @@ private:
 		case ESwagTok::LBracket:
 		{
 			Advance();
+			if (Check(ESwagTok::Colon) && Peek(1).Kind == ESwagTok::RBracket) // [:] an empty map
+			{
+				Advance();
+				Advance();
+				return MakeUnique<FSwagMapExpr>(T.Span);
+			}
 			auto E = MakeUnique<FSwagArrayExpr>(T.Span);
 			if (!Check(ESwagTok::RBracket))
 			{
-				do { E->Items.Add(NestedExpression()); } while (!bPanic && Match(ESwagTok::Comma));
+				FSwagExprPtr First = NestedExpression();
+				if (!bPanic && Match(ESwagTok::Colon)) return MapLiteral(T.Span, MoveTemp(First));
+				E->Items.Add(MoveTemp(First));
+				while (!bPanic && Match(ESwagTok::Comma)) E->Items.Add(NestedExpression());
 			}
 			Expect(ESwagTok::RBracket, TEXT("Expected ']' to close the list"));
 			return MoveTemp(E);

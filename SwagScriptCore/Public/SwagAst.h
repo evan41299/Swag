@@ -17,7 +17,7 @@ enum class ESwagExpr : uint8
 {
 	Int, Float, String, Interp, Bool, Null, Me, Name,
 	Unary, Binary, Logical, Ternary, Coalesce, Unwrap,
-	Call, Method, Index, Array
+	Call, Method, Index, Array, Map
 };
 
 enum class ESwagStmt : uint8
@@ -35,13 +35,16 @@ struct FSwagTypeRef
 {
 	FString Name;         // empty = no type written
 	int32 ArrayDims = 0;  // int[] = 1
+	TSharedPtr<FSwagTypeRef> Key, Value; // map<Key, Value>: Name is "map"
 
 	bool IsSet() const { return !Name.IsEmpty(); }
+	bool IsMap() const { return Key.IsValid(); }
 	bool IsUntyped() const { return !IsSet() || Name.Equals(TEXT("auto"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("var"), ESearchCase::IgnoreCase); }
 	bool IsVoid() const { return ArrayDims == 0 && Name.Equals(TEXT("void"), ESearchCase::IgnoreCase); }
 	FString ToString() const
 	{
 		FString Out = Name;
+		if (IsMap()) Out += TEXT("<") + Key->ToString() + TEXT(", ") + Value->ToString() + TEXT(">");
 		for (int32 i = 0; i < ArrayDims; ++i) Out += TEXT("[]");
 		return Out;
 	}
@@ -104,6 +107,7 @@ struct FSwagUnwrapExpr   : TSwagNode<FSwagExpr, ESwagExpr::Unwrap>   { using TSw
 struct FSwagCallExpr     : TSwagNode<FSwagExpr, ESwagExpr::Call>     { using TSwagNode::TSwagNode; FString Callee; TArray<FSwagExprPtr> Args; };
 struct FSwagIndexExpr    : TSwagNode<FSwagExpr, ESwagExpr::Index>    { using TSwagNode::TSwagNode; FSwagExprPtr Target, Index; };   // a[i]
 struct FSwagArrayExpr    : TSwagNode<FSwagExpr, ESwagExpr::Array>    { using TSwagNode::TSwagNode; TArray<FSwagExprPtr> Items; };
+struct FSwagMapExpr      : TSwagNode<FSwagExpr, ESwagExpr::Map>      { using TSwagNode::TSwagNode; TArray<FSwagExprPtr> Keys, Values; }; // ["gold": 10], [:]
 
 
 /** target.Name args. Resolved by the compiler as a device call, an enum value, or dot-call sugar: Name(target, args). */
@@ -164,6 +168,7 @@ struct FSwagForeachStmt : TSwagNode<FSwagStmt, ESwagStmt::Foreach>
 	using TSwagNode::TSwagNode;
 	FSwagTypeRef VarType;
 	FString Var;
+	FString ValueVar; // foreach k, v in stock (Var is the key) / foreach i, x in xs (Var is the index)
 	FSwagExprPtr Items;
 	TUniquePtr<FSwagBlockStmt> Body;
 };

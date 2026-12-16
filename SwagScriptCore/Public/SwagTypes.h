@@ -82,7 +82,7 @@ struct FSwagString
  */
 struct SWAGSCRIPTCORE_API FSwagValue
 {
-	enum class EType : uint8 { Null, Bool, Int, Float, String, Device, Array, Enum, Struct, Color };
+	enum class EType : uint8 { Null, Bool, Int, Float, String, Device, Array, Enum, Struct, Color, Map };
 
 	EType Type = EType::Null;
 	union
@@ -90,7 +90,7 @@ struct SWAGSCRIPTCORE_API FSwagValue
 		int64 I = 0;             // Int, or a Color packed as 0xRRGGBBAA (sRGB, like a color picker)
 		bool B;                  // Bool
 		double F;                // Float
-		FSwagArray* Array;       // Array items or struct fields. Lives on the runner's heap; reclaimed by its garbage collector
+		FSwagArray* Array;       // Array items, struct fields or a map's pairs. Lives on the runner's heap; reclaimed by its garbage collector
 		FSwagString* StrRep;     // String (use GetString). Reference counted
 		uint32 NameIds[2];       // Device: [0]; Enum: [0] member, [1] enum type (use GetName / GetOwner)
 		uint64 Bits;             // all 8 bytes at once, for copying
@@ -128,6 +128,9 @@ struct SWAGSCRIPTCORE_API FSwagValue
 	static FSwagValue MakeArray(FSwagArray* V)          { FSwagValue R; R.Type = EType::Array;  R.Array = V; return R; }
 	static FSwagValue MakeEnum(FName Enum, FName Value) { FSwagValue R; R.Type = EType::Enum;   R.NameIds[0] = SwagNames::Intern(Value); R.NameIds[1] = SwagNames::Intern(Enum); return R; }
 	static FSwagValue MakeStruct(FSwagArray* V)         { FSwagValue R; R.Type = EType::Struct; R.Array = V; return R; }
+	static FSwagValue MakeMap(FSwagArray* V)            { FSwagValue R; R.Type = EType::Map;    R.Array = V; return R; }
+	/** Arrays, structs and maps: values that live on a runner's heap (FSwagValue::Array). */
+	bool IsHeap() const { return (Type == EType::Array || Type == EType::Struct || Type == EType::Map) && Array; }
 	static FSwagValue MakeColor(uint8 Red, uint8 Green, uint8 Blue, uint8 Alpha = 255)
 	{
 		FSwagValue R;
@@ -154,7 +157,7 @@ struct SWAGSCRIPTCORE_API FSwagValue
 	/** An enum value's type name; None for anything else. */
 	const FName& GetOwner() const;
 
-	/** Values for primitives and enums, field by field for structs, identity for arrays and devices. 1 == 1.0 is true. */
+	/** Values for primitives and enums, field by field for structs, identity for arrays, maps and devices. 1 == 1.0 is true. */
 	bool Equals(const FSwagValue& Other) const;
 	FString ToString() const;
 	const TCHAR* TypeName() const;
@@ -184,10 +187,37 @@ namespace SwagColor
 	SWAGSCRIPTCORE_API void Names(TArray<FString>& Out);
 }
 
-/** Growable, reference-type array - or a struct's fields, when Struct is set. Owned by FSwagRunner's heap. */
+/**
+ * Growable, reference-type array - or a struct's fields, when Struct is set - or a map, when bMap is set.
+ * Owned by FSwagRunner's heap.
+ *
+ * LEARN: a map keeps its pairs in Items in the order they were added (key, value, key, value...), so
+ * foreach visits them the same way on every machine (networking, replays), and Slots is a hash index
+ * into them: open addressing, linear probing, a power-of-two size kept at least twice the pair count.
+ */
 struct FSwagArray
 {
 	TArray<FSwagValue> Items;
 	const FSwagStructType* Struct = nullptr;
 	bool bMarked = false;
+	bool bMap = false;
+	TArray<int32> Slots; // map only: pair index, or -1 for an empty slot
 };
+
+/** Maps: FSwagArrays with bMap set (FSwagValue::EType::Map). Used by the VM and by hosts building maps. */
+namespace SwagMap
+{
+	/** Can this be a key? Text, whole numbers, true/false, enum values and devices (not floats, colors or collections). */
+	SWAGSCRIPTCORE_API bool IsKey(const FSwagValue& Key);
+	inline int32 Num(const FSwagArray& Map) { return Map.Items.Num() / 2; }
+	inline const FSwagValue& KeyAt(const FSwagArray& Map, int32 Pair) { return Map.Items[Pair * 2]; }
+	inline const FSwagValue& ValueAt(const FSwagArray& Map, int32 Pair) { return Map.Items[Pair * 2 + 1]; }
+	/** Key's value, or nullptr when it isn't there. Key must be IsKey. */
+	SWAGSCRIPTCORE_API const FSwagValue* Find(const FSwagArray& Map, const FSwagValue& Key);
+	/** Sets Key's value, adding it at the end when it's new (returns true then). Key must be IsKey. */
+	SWAGSCRIPTCORE_API bool Set(FSwagArray& Map, const FSwagValue& Key, const FSwagValue& Value);
+	/** Removes Key; the rest keep their order. False if it wasn't there. */
+	SWAGSCRIPTCORE_API bool Remove(FSwagArray& Map, const FSwagValue& Key);
+	/** Rebuilds the index from Items (after copying or editing Items directly). */
+	SWAGSCRIPTCORE_API void Reindex(FSwagArray& Map);
+}

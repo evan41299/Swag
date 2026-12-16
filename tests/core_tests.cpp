@@ -13,6 +13,7 @@ struct FRoom : ISwagSchema, ISwagHost
 		{ "lamp", { { "toggle", 0 }, { "ison", 0 }, { "setlevel", 1 }, { "getlevel", 0 } } },
 		{ "door", { { "isopen", 0 } } },
 		{ "kettle", { { "boil", 0 } } },
+		{ "shop", { { "getprices", 0 }, { "getnames", 0 }, { "many", 1 } } }, // collections built by the host (SwagHeap)
 	};
 	std::vector<std::string> Log;
 	bool bLampOn = false;
@@ -53,6 +54,20 @@ struct FRoom : ISwagSchema, ISwagHost
 		if (Dev == "lamp" && Method == "setlevel") LampLevel = Args[0];
 		if (Dev == "lamp" && Method == "getlevel") Out = LampLevel;
 		if (Dev == "door" && Method == "isopen") Out = FSwagValue::MakeBool(true);
+		if (Dev == "shop" && Method == "getnames") Out = SwagHeap::NewArray({ FSwagValue::MakeString(FString("axe")), FSwagValue::MakeString(FString("rope")) });
+		if (Dev == "shop" && Method == "getprices")
+		{
+			FSwagValue Tags = SwagHeap::NewArray({ FSwagValue::MakeString(FString("sharp")) }); // made first: must survive the map's allocation
+			Out = SwagHeap::NewMap(); // filled after: Tags is only kept alive by the host-call pin meanwhile
+			SwagMap::Set(*Out.Array, FSwagValue::MakeString(FString("axe")), FSwagValue::MakeInt(12));
+			SwagMap::Set(*Out.Array, FSwagValue::MakeString(FString("tags")), Tags);
+		}
+		if (Dev == "shop" && Method == "many")
+		{
+			TArray<FSwagValue> Items;
+			for (int64 i = 0; i < Args[0].I; ++i) Items.Add(FSwagValue::MakeInt(i));
+			Out = SwagHeap::NewArray(MoveTemp(Items));
+		}
 		return true;
 	}
 	bool IsDeviceAlive(FName D) const override { return HasDevice(D); }
@@ -1298,6 +1313,181 @@ when me
     print "x"
 )");
 		Expect(Contains(M, "Expected '.' and an event after 'me'"), "when me without an event is a clear error");
+	}
+
+	// Maps: ["key": value] literals, map<K, V> types, a missing key is null, foreach in insertion order
+	{
+		auto M = Run("map basics", R"(
+stock = ["gold": 10, "wood": 3]
+print stock["gold"]
+print stock["iron"] ?? 0
+stock["iron"] = 7
+stock["gold"] += 5
+print stock
+print stock.count
+print stock.has("wood")
+stock["wood"] = null
+print stock.has("wood")
+print stock.remove("gold")
+print stock.remove("gold")
+print stock
+empty = [:]
+print empty
+print empty.count
+)");
+		Expect(Contains(M, "print: 10") && Contains(M, "print: 0"), "map index and ?? on a missing key");
+		Expect(Contains(M, "print: [\"gold\": 15, \"wood\": 3, \"iron\": 7]"), "map prints in insertion order, += updates in place");
+		Expect(Contains(M, "print: 3") && Contains(M, "print: true") && Contains(M, "print: false"), "count, has, null removes");
+		Expect(Contains(M, "print: [\"iron\": 7]") && Contains(M, "print: [:]"), "remove and the empty map");
+
+		M = Run("map foreach", R"(
+map<string, int> scores = ["ann": 3, "bo": 5, "cy": 1]
+foreach name in scores
+    print "key {name}"
+total = 0
+foreach name, score in scores
+    total += score
+    print "{name}={score}"
+print total
+foreach i, x in [10, 20]
+    print "{i}:{x}"
+foreach (k, v in scores) { if (k == "bo") { scores[k] = null; } }
+print scores
+print keys(scores)
+print scores.values
+)");
+		Expect(Contains(M, "print: key ann") && Contains(M, "print: bo=5") && Contains(M, "print: 9"), "foreach over keys and key, value");
+		Expect(Contains(M, "print: 0:10") && Contains(M, "print: 1:20"), "foreach index, item over an array");
+		Expect(Contains(M, "print: [\"ann\": 3, \"cy\": 1]"), "removing inside foreach is safe");
+		Expect(Contains(M, "print: [ann, cy]") && Contains(M, "print: [3, 1]"), "keys and values in order");
+
+		M = Run("map types", R"(
+map<string, int> stock = [:]
+stock["gold"] = "lots"
+)");
+		Expect(Contains(M, "Each value of this map is an int"), "a typed map checks its values");
+		M = Run("map key types", R"(
+map<string, int> stock = [:]
+print stock[3]
+x = [1.5: "a"]
+)");
+		Expect(Contains(M, "This map's keys are string, so the key can't be an int"), "a typed map checks its keys");
+		Expect(Contains(M, "A map key must be text, a whole number"), "floats can't be keys");
+		M = Run("map mixed literal", R"(
+x = ["a": 1, "b": "two"]
+)");
+		Expect(Contains(M, "Every value in a map must be the same type"), "map literal values agree");
+		M = Run("map literal syntax", R"(
+x = ["a": 1, "b"]
+)");
+		Expect(Contains(M, "Expected ':' after the key"), "a map entry without a value is a clear error");
+		M = Run("map add", R"(
+m = [:]
+m.add 3
+)");
+		Expect(Contains(M, "Maps don't use add"), "add on a map points to m[key] = value");
+
+		M = Run("map runtime key", R"(
+void put(m, k)
+    m[k] = 1
+m = [:]
+put(m, 1.5)
+)");
+		Expect(Contains(M, "A map key must be text, a whole number, true/false, an enum value or a device - not a float"), "a bad key found at runtime");
+
+		M = Run("map keys of many kinds", R"(
+enum Mode { Low, High }
+m = [:]
+m[1] = "int"
+m[true] = "bool"
+m[Mode.High] = "enum"
+m[lamp] = "device"
+m["1"] = "text"
+print m[1]
+print m["1"]
+print m[Mode.High]
+print m[lamp]
+print m.count
+copied = copy(m)
+copied[1] = "changed"
+print m[1]
+print copied[1]
+print m == copied
+)");
+		Expect(Contains(M, "print: int") && Contains(M, "print: text") && Contains(M, "print: enum") && Contains(M, "print: device"), "int, text, enum and device keys stay apart");
+		Expect(Contains(M, "print: 5") && Contains(M, "print: changed") && Contains(M, "print: false"), "copy makes a separate map");
+
+		M = Run("map in struct and nested", R"(
+struct Inventory
+    map<string, int> items
+    owner = "ann"
+a = Inventory()
+b = Inventory()
+a.items["gold"] = 1
+print b.items.count
+map<string, map<string, int>> byPlayer = [:]
+byPlayer["ann"] = ["gold": 2]
+print byPlayer["ann"]["gold"]
+print byPlayer
+)");
+		Expect(Contains(M, "print: 0") && Contains(M, "print: 2"), "struct maps start fresh; maps nest");
+		Expect(Contains(M, "print: [\"ann\": [\"gold\": 2]]"), "nested map prints");
+
+		M = Run("map literal over lines", R"(
+prices = [
+    "gold": 10,
+    "wood": 2
+]
+print prices["wood"]
+)");
+		Expect(Contains(M, "print: 2"), "a map literal can span lines");
+
+		M = Run("host-made collections", R"(
+foreach n in shop.names
+    print "sells {n}"
+p = shop.prices
+print p["axe"]
+print p["tags"]
+junk = 0
+while junk < 60
+    tmp = [junk]
+    q = shop.prices // a collection can land mid-call, between the host's two allocations
+    assert(q["tags"][0] == "sharp")
+    junk++
+print p
+print shop.many(3)
+)");
+		Expect(Contains(M, "print: sells rope") && Contains(M, "print: 12") && Contains(M, "print: [sharp]"), "a device function can return arrays and maps");
+		Expect(Contains(M, "print: [\"axe\": 12, \"tags\": [sharp]]") && Contains(M, "print: [0, 1, 2]"), "host-made collections survive garbage collection");
+		M = Run("host-made collection too big", R"(
+x = shop.many(500)
+)");
+		Expect(Contains(M, "Out of memory"), "a host collection past the heap limit fails the call cleanly");
+		Expect(!SwagHeap::InHostCall() && SwagHeap::NewArray({}).IsNull(), "SwagHeap only works inside a host call");
+
+		// Many keys: the index grows and stays right, and garbage collection keeps maps alive
+		M = Run("map growth", R"(
+m = [:]
+i = 0
+while i < 40
+    m["k{i}"] = i
+    i++
+junk = 0
+while junk < 200
+    tmp = [1, 2, 3]
+    junk++
+print m["k0"] + m["k15"] + m["k39"]
+print m.count
+i = 0
+while i < 40
+    if i % 2 == 0
+        m["k{i}"] = null
+    i++
+print m.count
+print m["k15"]
+print m["k16"] ?? -1
+)", 20);
+		Expect(Contains(M, "print: 54") && Contains(M, "print: 40") && Contains(M, "print: 20") && Contains(M, "print: 15") && Contains(M, "print: -1"), "a big map grows, survives GC and shrinks");
 	}
 
 	printf("\n%s: %d failure(s)\n", Failures ? "FAILED" : "PASSED", Failures);

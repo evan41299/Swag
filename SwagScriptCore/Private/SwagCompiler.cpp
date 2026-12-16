@@ -29,10 +29,14 @@ const FSwagBuiltinInfo GBuiltins[] = {
 	{ TEXT("sqrt"),  1, 1 },
 	{ TEXT("pow"),   2, 2 },  // int ** non-negative int stays an int
 	{ TEXT("lerp"),  3, 3 },  // lerp(from, to, t): t=0 -> from, t=1 -> to
-	{ TEXT("copy"),  1, 1 },  // a new array or struct with the same contents (one level deep)
+	{ TEXT("copy"),  1, 1 },  // a new array, map or struct with the same contents (one level deep)
 	// colors: names like red are values too (see SwagColor)
 	{ TEXT("rgb"),   3, 4 },  // rgb(255, 120, 0): each 0 to 255, clamped; a 4th is alpha
 	{ TEXT("hsv"),   3, 3 },  // hsv(hue 0-360, saturation 0-1, value 0-1): hsv(t * 360, 1, 1) is a rainbow
+	// maps
+	{ TEXT("has"),    2, 2 }, // stock.has "gold": is the key there (even when its value is... never: null removes it)
+	{ TEXT("keys"),   1, 1 }, // a new array of the keys, in the order they were added
+	{ TEXT("values"), 1, 1 }, // a new array of the values, same order
 };
 static_assert(sizeof(GBuiltins) / sizeof(GBuiltins[0]) == static_cast<size_t>(ESwagBuiltin::Num), "builtin table out of sync");
 
@@ -186,13 +190,32 @@ bool AlwaysReturns(const FSwagStmt& S)
  */
 struct FType
 {
-	enum class EKind : uint8 { Dynamic, Null, Bool, Int, Float, String, Color, Device, Enum, Struct };
+	enum class EKind : uint8 { Dynamic, Null, Bool, Int, Float, String, Color, Device, Enum, Struct, Map };
 
 	EKind Kind = EKind::Dynamic;
 	FString Name;           // Enum and Struct: the type's name. Device: the type written (Lamp), or empty for any device
 	int32 Dims = 0;         // int[] = 1
 	bool bNullable = false; // may be null at runtime
 	bool bExact = false;
+	TSharedPtr<FType> Key, Value; // Map: map<Key, Value> (both always set)
+
+	static FType MapOf(const FType& InKey, const FType& InValue)
+	{
+		FType T = Of(EKind::Map, false);
+		T.Key = MakeShared<FType>(InKey);
+		T.Value = MakeShared<FType>(InValue);
+		T.Key->bNullable = T.Value->bNullable = false; // null is never a key, and storing null removes the key
+		T.Key->bExact = T.Value->bExact = false;      // like array items: untyped code may have put anything there
+		return T;
+	}
+	/** Could a value of type B go where A is, as far as the compiler can tell (either side unknown counts)? */
+	static bool Compatible(const FType& A, const FType& B)
+	{
+		if (A.Kind == EKind::Dynamic || B.Kind == EKind::Dynamic) return A.IsDynamic() || B.IsDynamic() || A.Dims == B.Dims;
+		return A.SameShape(B);
+	}
+	/** Types a map key can be (Dynamic: checked when it runs). */
+	bool IsKeyType() const { return IsDynamic() || Is(EKind::String) || Is(EKind::Int) || Is(EKind::Bool) || Is(EKind::Enum) || Is(EKind::Device); }
 
 	static FType Dyn() { return FType(); }
 	static FType Of(EKind InKind, bool bInExact = true)
@@ -212,6 +235,7 @@ struct FType
 
 	bool IsDynamic() const { return Kind == EKind::Dynamic && Dims == 0; }
 	bool IsArray() const { return Dims > 0; }
+	bool IsMap() const { return Kind == EKind::Map && Dims == 0; }
 	bool Is(EKind K) const { return Kind == K && Dims == 0; }
 	bool IsNumber() const { return Is(EKind::Int) || Is(EKind::Float); }
 	/** Ints, floats, bools and colors: values, never null unless a variable started as null. */
@@ -220,6 +244,16 @@ struct FType
 	/** Safe for the unchecked instructions. */
 	bool ExactInt() const { return Is(EKind::Int) && bExact && !bNullable; }
 	bool ExactFloat() const { return Is(EKind::Float) && bExact && !bNullable; }
+
+	/** An array of this: int -> int[] (an array value itself is never null). */
+	FType ArrayOf() const
+	{
+		FType A = *this;
+		++A.Dims;
+		A.bNullable = false;
+		A.bExact = false;
+		return A;
+	}
 
 	FType Element() const
 	{
@@ -235,6 +269,7 @@ struct FType
 	{
 		if (Kind != O.Kind || Dims != O.Dims) return false;
 		if (Kind == EKind::Device) return true; // device types aren't tracked yet: any device fits any device variable
+		if (Kind == EKind::Map) return Compatible(*Key, *O.Key) && Compatible(*Value, *O.Value);
 		return Name.IsEmpty() || O.Name.IsEmpty() || Name.Equals(O.Name, ESearchCase::IgnoreCase);
 	}
 
@@ -253,6 +288,7 @@ struct FType
 		case EKind::Device:  Out = Name.IsEmpty() ? TEXT("device") : Name; break;
 		case EKind::Enum:
 		case EKind::Struct:  Out = Name; break;
+		case EKind::Map:     Out = TEXT("map<") + Key->ToString() + TEXT(", ") + Value->ToString() + TEXT(">"); break;
 		}
 		for (int32 i = 0; i < Dims; ++i) Out += TEXT("[]");
 		return Out;
@@ -282,6 +318,7 @@ struct FType
 		case EKind::Device: return FSwagValue::EType::Device;
 		case EKind::Enum:   return FSwagValue::EType::Enum;
 		case EKind::Struct: return FSwagValue::EType::Struct;
+		case EKind::Map:    return FSwagValue::EType::Map;
 		default:            return FSwagValue::EType::Null;
 		}
 	}
@@ -414,6 +451,7 @@ private:
 		{
 			FSwagValue Value;
 			bool bFreshArray = false;  // starts as its own new [] (one constant array would be shared by every struct)
+			bool bFreshMap = false;    // starts as its own new [:]
 		};
 		TArray<FDefault> Defaults;    // one per field
 		TArray<FType> FieldTypes;     // one per field (Dynamic where none is written)
@@ -649,7 +687,7 @@ private:
 		for (const FSwagField& Field : Info.Decl->Fields)
 		{
 			FSwagValue Value; // null
-			bool bFresh = false;
+			bool bFresh = false, bFreshMap = false;
 			if (Field.Default)
 			{
 				const FSwagExpr& D = *Field.Default;
@@ -657,14 +695,22 @@ private:
 				{
 					bFresh = true;
 				}
+				else if (D.Kind == ESwagExpr::Map && SwagCast<FSwagMapExpr>(D).Keys.IsEmpty())
+				{
+					bFresh = bFreshMap = true;
+				}
 				else if (!ConstantValue(D, Value) && !EnumConstant(D, Value))
 				{
-					Error(Field.Span, TEXT("A field's default must be a plain value (3, \"hi\", true), an enum value or []"));
+					Error(Field.Span, TEXT("A field's default must be a plain value (3, \"hi\", true), an enum value, [] or [:]"));
 				}
 			}
 			else if (Field.Type.ArrayDims > 0)
 			{
 				bFresh = true; // int[] scores starts as []
+			}
+			else if (Field.Type.IsMap() || (Field.Type.IsSet() && Field.Type.Name.Equals(TEXT("map"), ESearchCase::IgnoreCase)))
+			{
+				bFresh = bFreshMap = true; // map<string, int> stock starts as [:]
 			}
 			else if (Field.Type.Name.Equals(TEXT("int"), ESearchCase::IgnoreCase)) Value = FSwagValue::MakeInt(0);
 			else if (Field.Type.Name.Equals(TEXT("float"), ESearchCase::IgnoreCase)) Value = FSwagValue::MakeFloat(0.0);
@@ -681,7 +727,8 @@ private:
 			if (Field.Type.IsUntyped() && Field.Default && !bFresh) Type = TypeOfValue(Value); // float water = 1.0 or water = 1.0: same
 			if (Type.Is(FType::EKind::Null)) Type = FType::Dyn();
 			Info.FieldTypes.Add(Type);
-			Info.Defaults.Add({ MoveTemp(Value), bFresh });
+			if (Field.Type.IsUntyped() && bFreshMap) Type = FType::MapOf(FType::Dyn(), FType::Dyn());
+			Info.Defaults.Add({ MoveTemp(Value), bFresh && !bFreshMap, bFreshMap });
 		}
 	}
 
@@ -728,6 +775,7 @@ private:
 		{
 			const int32 Reg = Alloc();
 			if (Info.Defaults[i].bFreshArray) Emit(Span, ESwagOp::MakeArray, Reg, Reg, 0);
+			else if (Info.Defaults[i].bFreshMap) Emit(Span, ESwagOp::MakeMap, Reg, Reg, 0);
 			else Emit(Span, ESwagOp::LoadK, Reg, AddConst(Info.Defaults[i].Value));
 		}
 		Emit(Span, ESwagOp::MakeStruct, Dst, Index, First);
@@ -1461,7 +1509,7 @@ private:
 				Value = ExprRK(*A.Value, &ValueType);
 				if (A.bExpectArray) Emit(A.Span, ESwagOp::ExpectArray, Value = AsReg(Value, A.Span));
 			}
-			CheckFits(Item, ValueType, A.Span, TEXT("Each item of this array"));
+			CheckFits(Item, ValueType, A.Span, ArrayType.IsMap() ? TEXT("Each value of this map") : TEXT("Each item of this array"));
 			Emit(A.Span, ESwagOp::SetIndex, Array, Index, Value);
 			FreeTo(Mark);
 			return;
@@ -1734,9 +1782,9 @@ private:
 		++ScopeDepth;
 		const int32 ItemsSlot = Alloc();
 		const FType ItemsType = Expr(*F.Items, ItemsSlot);
-		if (!ItemsType.IsDynamic() && !ItemsType.IsArray())
+		if (!ItemsType.IsDynamic() && !ItemsType.IsArray() && !ItemsType.IsMap())
 		{
-			Error(F.Span, FString::Printf(TEXT("foreach needs an array, but this is %s"), *ItemsType.Described()));
+			Error(F.Span, FString::Printf(TEXT("foreach needs an array or a map, but this is %s"), *ItemsType.Described()));
 		}
 		AddHidden(TEXT("#items"), ItemsType);
 		const int32 IndexSlot = Alloc();
@@ -1752,8 +1800,20 @@ private:
 		BeginLoop();
 		++ScopeDepth;
 		const int32 Var = Alloc();
-		Emit(F.Span, ESwagOp::Index, Var, ItemsSlot, IndexSlot);
-		Locals[DeclareLocal(F.Var, F.Span, true, ItemsType.IsArray() ? ItemsType.Element() : FType::Dyn())].bWarnUnused = false;
+		// What each name gets: an array's items (or index, item); a map's keys (or key, value).
+		const FType First = ItemsType.IsMap() ? *ItemsType.Key : F.ValueVar.IsEmpty() ? (ItemsType.IsArray() ? ItemsType.Element() : FType::Dyn())
+			: ItemsType.IsArray() ? FType::Of(FType::EKind::Int) : FType::Dyn();
+		const ESwagOp Op = !F.ValueVar.IsEmpty() ? ESwagOp::ForPair : ItemsType.IsArray() ? ESwagOp::Index : ESwagOp::ForItem;
+		Emit(F.Span, Op, Var, ItemsSlot, IndexSlot);
+		Locals[DeclareLocal(F.Var, F.Span, true, First)].bWarnUnused = false;
+		if (!F.ValueVar.IsEmpty())
+		{
+			const int32 ValueReg = Alloc();
+			check(ValueReg == Var + 1); // ForPair writes the value right after the key
+			(void)ValueReg;
+			const FType Second = ItemsType.IsMap() ? *ItemsType.Value : ItemsType.IsArray() ? ItemsType.Element() : FType::Dyn();
+			Locals[DeclareLocal(F.ValueVar, F.Span, true, Second)].bWarnUnused = false;
+		}
 		for (const FSwagStmtPtr& Child : F.Body->Body) Stmt(*Child);
 		EndScope(F.Span);
 		const FLoop Loop = EndLoop(P->Code.Num()); // continue: move to the next item
@@ -2018,6 +2078,26 @@ private:
 			Type = ItemsType;
 			++Type.Dims;
 			Type.bNullable = false;
+			break;
+		}
+		case ESwagExpr::Map:
+		{
+			// ["gold": 10, "wood": 3]: keys and values each hold one type, like an array's items.
+			const FSwagMapExpr& M = SwagCast<FSwagMapExpr>(E);
+			const int32 First = Top;
+			FType KeyType = FType::Dyn(), ValueType = FType::Dyn();
+			for (int32 i = 0; i < M.Keys.Num(); ++i)
+			{
+				const FType K = Expr(*M.Keys[i], Alloc());
+				const FType V = Expr(*M.Values[i], Alloc());
+				CheckKey(i ? KeyType : FType::Dyn(), K, M.Keys[i]->Span);
+				KeyType = i ? Either(KeyType, K, M.Keys[i]->Span, TEXT("Every key in a map")) : K;
+				ValueType = i ? Either(ValueType, V, M.Values[i]->Span, TEXT("Every value in a map")) : V;
+			}
+			Emit(E.Span, ESwagOp::MakeMap, Dst, First, M.Keys.Num());
+			if (KeyType.Is(FType::EKind::Null)) KeyType = FType::Dyn();
+			if (ValueType.Is(FType::EKind::Null)) ValueType = FType::Dyn(); // ["a": null]: nothing to go on
+			Type = FType::MapOf(KeyType, ValueType);
 			break;
 		}
 		default:
@@ -2383,6 +2463,19 @@ private:
 			{
 				CheckFits(ArgTypes[0].Element(), ArgTypes[1], Span, TEXT("Each item of this array"));
 			}
+			if (Which == ESwagBuiltin::Add && !ArgTypes.IsEmpty() && ArgTypes[0].IsMap())
+			{
+				Error(Span, TEXT("Maps don't use add - set a key instead: stock[\"gold\"] = 10"));
+			}
+			if ((Which == ESwagBuiltin::Has || Which == ESwagBuiltin::Remove) && ArgTypes.Num() == 2 && ArgTypes[0].IsMap())
+			{
+				CheckKey(*ArgTypes[0].Key, ArgTypes[1], Span);
+			}
+			if ((Which == ESwagBuiltin::Has || Which == ESwagBuiltin::Keys || Which == ESwagBuiltin::Values)
+				&& !ArgTypes.IsEmpty() && !ArgTypes[0].IsDynamic() && !ArgTypes[0].IsMap())
+			{
+				Error(Span, FString::Printf(TEXT("%s needs a map, but this is %s"), Info.Name, *ArgTypes[0].Described()));
+			}
 			Emit(Span, ESwagOp::CallBuiltin, Base, Builtin, Argc);
 			if (OutType) *OutType = BuiltinType(Which, ArgTypes);
 		}
@@ -2442,6 +2535,12 @@ private:
 		using EKind = FType::EKind;
 		if (Ref.IsUntyped()) return FType::Dyn();
 		FType T;
+		if (Ref.IsMap() || Ref.Name.Equals(TEXT("map"), ESearchCase::IgnoreCase)) // map<string, int>, or plain map: map<any, any>
+		{
+			T = Ref.IsMap() ? FType::MapOf(TypeFromRef(*Ref.Key), TypeFromRef(*Ref.Value)) : FType::MapOf(FType::Dyn(), FType::Dyn());
+			T.Dims = Ref.ArrayDims;
+			return T;
+		}
 		static const TPair<const TCHAR*, EKind> Builtins[] = {
 			{ TEXT("int"), EKind::Int }, { TEXT("float"), EKind::Float }, { TEXT("bool"), EKind::Bool },
 			{ TEXT("string"), EKind::String }, { TEXT("color"), EKind::Color }, { TEXT("void"), EKind::Null },
@@ -2512,19 +2611,45 @@ private:
 		return FieldType(Target.Name, Member);
 	}
 
-	/** a[i]: checks both sides and gives the item type. */
+	/** a[i] / m[key]: checks both sides and gives the item type (for a map: its value type, or null when the key isn't there). */
 	FType ItemType(const FType& Array, const FType& Index, const FSwagSpan& Span)
 	{
+		if (Array.IsMap())
+		{
+			CheckKey(*Array.Key, Index, Span);
+			FType T = *Array.Value;
+			if (!T.IsDynamic()) T.bNullable = true;
+			return T;
+		}
 		if (!Array.IsDynamic() && !Array.IsArray())
 		{
-			Error(Span, FString::Printf(TEXT("Only arrays can use [ ], but this is %s"), *Array.Described()));
+			Error(Span, FString::Printf(TEXT("Only arrays and maps can use [ ], but this is %s"), *Array.Described()));
+			return FType::Dyn();
+		}
+		if (Array.IsDynamic()) // an array or a map: which is only known when it runs
+		{
+			if (!Index.IsKeyType()) Error(Span, FString::Printf(TEXT("[ ] needs an int (arrays) or a key (maps), but this is %s"), *Index.Described()));
 			return FType::Dyn();
 		}
 		if (!Index.IsDynamic() && !Index.Is(FType::EKind::Int))
 		{
 			Error(Span, FString::Printf(TEXT("An array index must be an int, but this is %s"), *Index.Described()));
 		}
-		return Array.IsArray() ? Array.Element() : FType::Dyn();
+		return Array.Element();
+	}
+
+	/** A key going into (or looked up in) a map whose keys are KeyType. */
+	void CheckKey(const FType& KeyType, const FType& Key, const FSwagSpan& Span)
+	{
+		if (Key.Is(FType::EKind::Null)) Error(Span, TEXT("A map key can't be null"));
+		else if (!Key.IsKeyType())
+		{
+			Error(Span, FString::Printf(TEXT("A map key must be text, a whole number, true/false, an enum value or a device - not %s"), *Key.Described()));
+		}
+		else if (!FType::Compatible(KeyType, Key))
+		{
+			Error(Span, FString::Printf(TEXT("This map's keys are %s, so the key can't be %s"), *KeyType.ToString(), *Key.Described()));
+		}
 	}
 
 	/** The name players see for a device function's value type ("int", "true/false", "text"...), as a type. */
@@ -2608,6 +2733,13 @@ private:
 		}
 		case ESwagBuiltin::Rgb: case ESwagBuiltin::Hsv:
 			return FType::Of(EKind::Color);
+		case ESwagBuiltin::Has:       return FType::Of(EKind::Bool);
+		case ESwagBuiltin::Keys: case ESwagBuiltin::Values:
+		{
+			if (Args.IsEmpty() || !Args[0].IsMap()) return FType::Dyn().ArrayOf();
+			FType T = Which == ESwagBuiltin::Keys ? *Args[0].Key : *Args[0].Value;
+			return T.ArrayOf();
+		}
 		default:
 			return FType::Dyn();
 		}
@@ -2841,7 +2973,7 @@ FString Swag::Disassemble(const FSwagProgram& Program)
 		TEXT("AddII"), TEXT("SubII"), TEXT("MulII"), TEXT("AddFF"), TEXT("SubFF"), TEXT("MulFF"),
 		TEXT("EqJumpII"), TEXT("NeJumpII"), TEXT("LtJumpII"), TEXT("LeJumpII"), TEXT("GtJumpII"), TEXT("GeJumpII"),
 		TEXT("IntToFloat"), TEXT("CheckType"),
-		TEXT("Unwrap"), TEXT("ExpectArray"), TEXT("MakeArray"), TEXT("MakeStruct"), TEXT("JumpIfField"),
+		TEXT("Unwrap"), TEXT("ExpectArray"), TEXT("MakeArray"), TEXT("MakeMap"), TEXT("ForItem"), TEXT("ForPair"), TEXT("MakeStruct"), TEXT("JumpIfField"),
 		TEXT("SetMember"), TEXT("Index"), TEXT("SetIndex"), TEXT("Len"), TEXT("AddInt"), TEXT("AddGlobalInt"),
 		TEXT("Call"), TEXT("Return"), TEXT("CallMethod"), TEXT("CallBuiltin"), TEXT("AwaitEvent"), TEXT("Halt"),
 	};

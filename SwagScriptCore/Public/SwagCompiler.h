@@ -45,12 +45,15 @@ enum class ESwagOp : uint8
 	Unwrap,            // R[A] must not be null (a!)
 	ExpectArray,       // R[A] must be an array (X are Y)
 	MakeArray,         // R[A] = a new array of R[B] .. R[B+C-1]
+	MakeMap,           // R[A] = a new map of C pairs: keys and values alternate in R[B] .. R[B+2C-1]
+	ForItem,           // foreach x in c: R[A] = map R[B]'s key number R[C], or array R[B]'s item R[C]
+	ForPair,           // foreach k, v in c: R[A], R[A+1] = map R[B]'s key and value number R[C], or array R[B]'s index R[C] and item
 	MakeStruct,        // R[A] = a new Structs[B], its fields from R[C] on
 	JumpIfField,       // R[B] is a struct with a field Names[C]: R[B] = that field, pc = A   (p.x when a function x also exists)
 	SetMember,         // R[A].Names[B] = RK(C): a struct field, or the device's Set<Name>(value)
-	Index,             // R[A] = R[B][RK(C)]
-	SetIndex,          // R[A][RK(B)] = RK(C)
-	Len,               // R[A] = the length of array R[B] (foreach)
+	Index,             // R[A] = R[B][RK(C)]          (a map without the key gives null)
+	SetIndex,          // R[A][RK(B)] = RK(C)          (on a map, null removes the key)
+	Len,               // R[A] = the length of array or map R[B] (foreach)
 	AddInt,            // R[A] += B          (x++, x -= 2)
 	AddGlobalInt,      // Globals[A] += B
 
@@ -162,6 +165,7 @@ enum class ESwagBuiltin : uint8
 	Print, Random, Wait, Assert, Find, IsValid, Add, Remove, Count, ToInt, ToFloat, ToString, DeltaTime,
 	Abs, Min, Max, Clamp, Round, Floor, Ceil, Sqrt, Pow, Lerp, Copy,
 	Rgb, Hsv,
+	Has, Keys, Values,
 	Num
 };
 

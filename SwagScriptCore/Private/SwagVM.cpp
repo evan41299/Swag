@@ -345,7 +345,7 @@ void FSwagRunner::CollectGarbage(const TArray<FSwagValue>* ExtraRoots)
 	TArray<FSwagArray*> Work;
 	auto Visit = [&Work](const FSwagValue& V)
 	{
-		if ((V.Type == EType::Array || V.Type == EType::Struct) && V.Array && !V.Array->bMarked)
+		if (V.IsHeap() && !V.Array->bMarked)
 		{
 			V.Array->bMarked = true;
 			Work.Add(V.Array);
@@ -362,6 +362,7 @@ void FSwagRunner::CollectGarbage(const TArray<FSwagValue>* ExtraRoots)
 	{
 		for (const FSwagValue& V : *ExtraRoots) Visit(V);
 	}
+	for (const FSwagValue& V : HostPins) Visit(V);
 	while (!Work.IsEmpty())
 	{
 		const FSwagArray* Array = Work.Pop(EAllowShrinking::No);
@@ -376,6 +377,91 @@ void FSwagRunner::CollectGarbage(const TArray<FSwagValue>* ExtraRoots)
 		HeapCells += 1 + Array->Items.Num();
 		return false;
 	});
+}
+
+namespace
+{
+	thread_local FSwagRunner* GHostRunner = nullptr; // whose host call is running on this thread (SwagHeap)
+}
+
+bool FSwagRunner::CallHost(ISwagHost& Host, FName Device, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Error)
+{
+	FSwagRunner* const Outer = GHostRunner;
+	GHostRunner = this;
+	bHostOutOfMemory = false;
+	bool bOk = Host.CallMethod(Device, Method, Args, Out, Error);
+	GHostRunner = Outer;
+	HostPins.Reset(); // the result is about to go in a register, which roots it from here on
+	if (bOk && bHostOutOfMemory)
+	{
+		Error = FString::Printf(TEXT("Out of memory: this PC's RAM holds %d values"), Limits.MaxHeapCells);
+		bOk = false;
+	}
+	return bOk;
+}
+
+FSwagArray* FSwagRunner::HostAlloc(TArray<FSwagValue>&& Items)
+{
+	const int32 Cells = 1 + Items.Num();
+	if (HeapCells + Cells > Limits.MaxHeapCells) CollectGarbage(&Items);
+	if (HeapCells + Cells > Limits.MaxHeapCells)
+	{
+		bHostOutOfMemory = true;
+		return nullptr;
+	}
+	HeapCells += Cells;
+	FSwagArray* Array = Heap.Add_GetRef(MakeUnique<FSwagArray>()).Get();
+	Array->Items = MoveTemp(Items);
+	HostPins.Add(FSwagValue::MakeArray(Array)); // a root until the call returns (the GC only follows Items)
+	return Array;
+}
+
+bool SwagHeap::InHostCall() { return GHostRunner != nullptr; }
+
+FSwagValue SwagHeap::NewArray(TArray<FSwagValue> Items)
+{
+	FSwagArray* Array = GHostRunner ? GHostRunner->HostAlloc(MoveTemp(Items)) : nullptr;
+	if (!Array) return FSwagValue();
+	return FSwagValue::MakeArray(Array);
+}
+
+FSwagValue SwagHeap::NewMap(TArray<FSwagValue> Pairs)
+{
+	FSwagArray* Map = GHostRunner ? GHostRunner->HostAlloc(MoveTemp(Pairs)) : nullptr;
+	if (!Map) return FSwagValue();
+	Map->bMap = true;
+	const TArray<FSwagValue> Raw = MoveTemp(Map->Items);
+	Map->Items.Reset();
+	for (int32 i = 0; i + 1 < Raw.Num(); i += 2)
+	{
+		if (SwagMap::IsKey(Raw[i]) && !Raw[i + 1].IsNull()) SwagMap::Set(*Map, Raw[i], Raw[i + 1]);
+	}
+	return FSwagValue::MakeMap(Map);
+}
+
+bool FSwagRunner::Reserve(int32 Cells, FFiber& F, const FSwagInstr& I, ISwagHost& Host)
+{
+	if (HeapCells + Cells > Limits.MaxHeapCells) CollectGarbage();
+	if (HeapCells + Cells > Limits.MaxHeapCells)
+	{
+		Fail(F, I, FString::Printf(TEXT("Out of memory: this PC's RAM holds %d values"), Limits.MaxHeapCells), Host);
+		return false;
+	}
+	HeapCells += Cells;
+	return true;
+}
+
+bool FSwagRunner::MapKeyOk(const FSwagValue& Key, FFiber& F, const FSwagInstr& I, ISwagHost& Host)
+{
+	if (SwagMap::IsKey(Key)) return true;
+	Fail(F, I, FString::Printf(TEXT("A map key must be text, a whole number, true/false, an enum value or a device - not %s"), *Key.Described()), Host);
+	return false;
+}
+
+void FSwagRunner::MapColumn(const FSwagArray& Map, int32 Column, TArray<FSwagValue>& Out)
+{
+	Out.Reserve(SwagMap::Num(Map));
+	for (int32 i = Column; i < Map.Items.Num(); i += 2) Out.Add(Map.Items[i]);
 }
 
 // ---- errors --------------------------------------------------------------------
@@ -559,7 +645,7 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			if (V.Type == Wanted) break;
 			if (Wanted == EType::Float && V.Type == EType::Int) { V.SetFloat(static_cast<double>(V.I)); break; }
 			static const TCHAR* const Wanting[] = { TEXT("null"), TEXT("true or false"), TEXT("an int"), TEXT("a float"), TEXT("a string"),
-				TEXT("a device"), TEXT("an array"), TEXT("an enum value"), TEXT("a struct"), TEXT("a color") };
+				TEXT("a device"), TEXT("an array"), TEXT("an enum value"), TEXT("a struct"), TEXT("a color"), TEXT("a map") };
 			Fail(F, I, FString::Printf(TEXT("'%s' must be %s, but this is %s"), *P.Names[I.C].ToString(), Wanting[static_cast<int32>(Wanted)], *V.Described()), Host);
 			break;
 		}
@@ -580,6 +666,40 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			Items.Append(R + I.B, I.C);
 			FSwagArray* Array = NewArray(MoveTemp(Items), F, I, Host);
 			if (Array) R[I.A] = FSwagValue::MakeArray(Array);
+			break;
+		}
+		case ESwagOp::MakeMap:
+		{
+			TArray<FSwagValue> Pairs;
+			Pairs.Append(R + I.B, I.C * 2);
+			FSwagArray* Map = NewArray(MoveTemp(Pairs), F, I, Host); // roots the pairs while it may collect
+			if (!Map) break;
+			Map->bMap = true;
+			const TArray<FSwagValue> Raw = MoveTemp(Map->Items);
+			Map->Items.Reset();
+			bool bOk = true;
+			for (int32 Pair = 0; Pair < I.C && bOk; ++Pair)
+			{
+				bOk = MapKeyOk(Raw[Pair * 2], F, I, Host);
+				if (bOk && !Raw[Pair * 2 + 1].IsNull()) SwagMap::Set(*Map, Raw[Pair * 2], Raw[Pair * 2 + 1]); // ["a": null] has no "a"; a repeated key: the last wins
+			}
+			if (bOk) R[I.A] = FSwagValue::MakeMap(Map);
+			break;
+		}
+		case ESwagOp::ForItem:
+		case ESwagOp::ForPair:
+		{
+			// LEARN: foreach walks a map's pairs in place, like an array (no copy of the keys): the loop asks
+			// Len again every round, so removing pairs inside the loop is safe - it just skips the pair moved down.
+			const FSwagValue& Items = R[I.B];
+			const int32 At = static_cast<int32>(R[I.C].I);
+			const bool bMap = Items.Type == EType::Map;
+			if (!bMap && Items.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("foreach needs an array or a map, but got %s"), *Items.Described()), Host); break; }
+			const FSwagArray& From = *Items.Array; // before writing R[A], which may be R[B]
+			if (I.Op == ESwagOp::ForItem) { R[I.A] = From.Items[bMap ? At * 2 : At]; break; }
+			const FSwagValue Second = From.Items[bMap ? At * 2 + 1 : At];
+			R[I.A] = bMap ? From.Items[At * 2] : FSwagValue::MakeInt(At);
+			R[I.A + 1] = Second;
 			break;
 		}
 		case ESwagOp::MakeStruct:
@@ -624,7 +744,7 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 				FString Error;
 				const FName Setter(*(TEXT("Set") + Member.ToString()));
 				const FSwagValue Arg = Value; // a copy: the host may cause a call that moves the stack
-				if (!Host.CallMethod(Target.GetName(), Setter, TConstArrayView<FSwagValue>(&Arg, 1), Ignored, Error)) Fail(F, I, Error, Host);
+				if (!CallHost(Host, Target.GetName(), Setter, TConstArrayView<FSwagValue>(&Arg, 1), Ignored, Error)) Fail(F, I, Error, Host);
 				break;
 			}
 			Fail(F, I, Target.IsNull()
@@ -637,7 +757,14 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 		{
 			const FSwagValue& Target = R[I.B];
 			const FSwagValue& Index = RK(I.C);
-			if (Target.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("Only arrays can use [ ], but this is %s"), *Target.Described()), Host); break; }
+			if (Target.Type == EType::Map)
+			{
+				if (!MapKeyOk(Index, F, I, Host)) break;
+				const FSwagValue* Found = SwagMap::Find(*Target.Array, Index);
+				R[I.A] = Found ? *Found : FSwagValue(); // missing: null, so `stock["gold"] ?? 0` works
+				break;
+			}
+			if (Target.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("Only arrays and maps can use [ ], but this is %s"), *Target.Described()), Host); break; }
 			if (Index.Type != EType::Int) { Fail(F, I, FString::Printf(TEXT("An array index must be an int, but this is %s"), *Index.Described()), Host); break; }
 			const FSwagArray* Array = Target.Array; // before writing R[A], which may be Target's register
 			if (Index.I < 0 || Index.I >= Array->Items.Num())
@@ -653,7 +780,16 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 		{
 			const FSwagValue& Target = R[I.A];
 			const FSwagValue& Index = RK(I.B);
-			if (Target.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("Only arrays can use [ ], but this is %s"), *Target.Described()), Host); break; }
+			if (Target.Type == EType::Map)
+			{
+				if (!MapKeyOk(Index, F, I, Host)) break;
+				const FSwagValue& Value = RK(I.C);
+				if (Value.IsNull()) { SwagMap::Remove(*Target.Array, Index); break; } // m[k] = null removes k
+				if (!SwagMap::Find(*Target.Array, Index) && !Reserve(2, F, I, Host)) break;
+				SwagMap::Set(*Target.Array, Index, Value);
+				break;
+			}
+			if (Target.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("Only arrays and maps can use [ ], but this is %s"), *Target.Described()), Host); break; }
 			if (Index.Type != EType::Int || Index.I < 0 || Index.I >= Target.Array->Items.Num())
 			{
 				Fail(F, I, FString::Printf(TEXT("Index %s is outside the array, which has %d items"), *Index.ToString(), Target.Array->Items.Num()), Host);
@@ -665,7 +801,8 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 		case ESwagOp::Len:
 		{
 			const FSwagValue& Items = R[I.B];
-			if (Items.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("foreach needs an array, but got %s"), *Items.Described()), Host); break; }
+			if (Items.Type == EType::Map) { R[I.A].SetInt(SwagMap::Num(*Items.Array)); break; }
+			if (Items.Type != EType::Array) { Fail(F, I, FString::Printf(TEXT("foreach needs an array or a map, but got %s"), *Items.Described()), Host); break; }
 			R[I.A].SetInt(Items.Array->Items.Num());
 			break;
 		}
@@ -749,7 +886,7 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			FSwagValue Result;
 			FString Error;
 			const FName Device = Target.GetName();
-			if (!Host.CallMethod(Device, Method, TConstArrayView<FSwagValue>(R + I.A + 1, I.C), Result, Error))
+			if (!CallHost(Host, Device, Method, TConstArrayView<FSwagValue>(R + I.A + 1, I.C), Result, Error))
 			{
 				Fail(F, I, Error, Host);
 				break;
@@ -1075,13 +1212,19 @@ bool FSwagRunner::Builtin(FFiber& F, const FSwagInstr& I, ISwagHost& Host)
 		Result = FSwagValue::MakeBool(Args[0].Type == EType::Device ? Host.IsDeviceAlive(Args[0].GetName()) : !Args[0].IsNull());
 		break;
 	case ESwagBuiltin::Add:
+		if (Args[0].Type == EType::Map) { Fail(F, I, TEXT("Maps don't use add - set a key instead: stock[\"gold\"] = 10"), Host); return true; }
 		if (!Expect(0, EType::Array, TEXT("an array"))) return true;
-		if (HeapCells + 1 > Limits.MaxHeapCells) { Fail(F, I, FString::Printf(TEXT("Out of memory: this PC's RAM holds %d values"), Limits.MaxHeapCells), Host); return true; }
-		++HeapCells;
+		if (!Reserve(1, F, I, Host)) return true;
 		Args[0].Array->Items.Add(Args[1]);
 		break;
 	case ESwagBuiltin::Remove:
 	{
+		if (Args[0].Type == EType::Map) // stock.remove "gold": the key, not a value
+		{
+			if (!MapKeyOk(Args[1], F, I, Host)) return true;
+			Result = FSwagValue::MakeBool(SwagMap::Remove(*Args[0].Array, Args[1]));
+			break;
+		}
 		if (!Expect(0, EType::Array, TEXT("an array"))) return true;
 		TArray<FSwagValue>& Items = Args[0].Array->Items;
 		const int32 Found = Items.IndexOfByPredicate([&](const FSwagValue& V) { return V.Equals(Args[1]); });
@@ -1091,6 +1234,7 @@ bool FSwagRunner::Builtin(FFiber& F, const FSwagInstr& I, ISwagHost& Host)
 	}
 	case ESwagBuiltin::Count:
 		if (Args[0].Type == EType::String) Result = FSwagValue::MakeInt(Args[0].GetString().Len());
+		else if (Args[0].Type == EType::Map) Result = FSwagValue::MakeInt(SwagMap::Num(*Args[0].Array));
 		else if (Expect(0, EType::Array, TEXT("an array"))) Result = FSwagValue::MakeInt(Args[0].Array->Items.Num());
 		else return true;
 		break;
@@ -1113,19 +1257,37 @@ bool FSwagRunner::Builtin(FFiber& F, const FSwagInstr& I, ISwagHost& Host)
 		Result = FSwagValue::MakeFloat(LastDelta);
 		break;
 	case ESwagBuiltin::Copy:
-		if ((Args[0].Type == EType::Array || Args[0].Type == EType::Struct) && Args[0].Array)
+		if (Args[0].IsHeap())
 		{
 			const FSwagArray& From = *Args[0].Array;
 			FSwagArray* To = NewArray(TArray<FSwagValue>(From.Items), F, I, Host);
 			if (!To) return true;
 			To->Struct = From.Struct;
-			Result = Args[0].Type == EType::Struct ? FSwagValue::MakeStruct(To) : FSwagValue::MakeArray(To);
+			To->bMap = From.bMap;
+			To->Slots = From.Slots;
+			Result = Args[0];
+			Result.Array = To;
 		}
 		else
 		{
 			Result = Args[0]; // numbers, strings, devices: already copies
 		}
 		break;
+	case ESwagBuiltin::Has:
+		if (!Expect(0, EType::Map, TEXT("a map")) || !MapKeyOk(Args[1], F, I, Host)) return true;
+		Result = FSwagValue::MakeBool(SwagMap::Find(*Args[0].Array, Args[1]) != nullptr);
+		break;
+	case ESwagBuiltin::Keys:
+	case ESwagBuiltin::Values:
+	{
+		if (!Expect(0, EType::Map, TEXT("a map"))) return true;
+		TArray<FSwagValue> Column;
+		MapColumn(*Args[0].Array, static_cast<ESwagBuiltin>(I.B) == ESwagBuiltin::Keys ? 0 : 1, Column);
+		FSwagArray* Array = NewArray(MoveTemp(Column), F, I, Host);
+		if (!Array) return true;
+		Result = FSwagValue::MakeArray(Array);
+		break;
+	}
 	case ESwagBuiltin::Abs: case ESwagBuiltin::Min: case ESwagBuiltin::Max: case ESwagBuiltin::Clamp:
 	case ESwagBuiltin::Round: case ESwagBuiltin::Floor: case ESwagBuiltin::Ceil:
 	case ESwagBuiltin::Sqrt: case ESwagBuiltin::Pow: case ESwagBuiltin::Lerp:
