@@ -85,6 +85,7 @@ struct SWAGSCRIPTCORE_API FSwagValue
 	enum class EType : uint8 { Null, Bool, Int, Float, String, Device, Array, Enum, Struct, Color, Map };
 
 	EType Type = EType::Null;
+	uint8 Aux = 0; // Device: 1 = a host handle in Bits (MakeHandle), 0 = a named device. Free padding: the value stays 16 bytes
 	union
 	{
 		int64 I = 0;             // Int, or a Color packed as 0xRRGGBBAA (sRGB, like a color picker)
@@ -93,18 +94,18 @@ struct SWAGSCRIPTCORE_API FSwagValue
 		FSwagArray* Array;       // Array items, struct fields or a map's pairs. Lives on the runner's heap; reclaimed by its garbage collector
 		FSwagString* StrRep;     // String (use GetString). Reference counted
 		uint32 NameIds[2];       // Device: [0]; Enum: [0] member, [1] enum type (use GetName / GetOwner)
-		uint64 Bits;             // all 8 bytes at once, for copying
+		uint64 Bits;             // all 8 bytes at once, for copying; a handle device's handle
 	};
 
 	FSwagValue() = default;
-	FSwagValue(const FSwagValue& Other) : Type(Other.Type), Bits(Other.Bits) { if (Type == EType::String) ++StrRep->Refs; }
-	FSwagValue(FSwagValue&& Other) noexcept : Type(Other.Type), Bits(Other.Bits) { Other.Type = EType::Null; }
+	// Copies are all 16 bytes at once (two moves): cheaper than field by field, and the padding is never read.
+	FSwagValue(const FSwagValue& Other) { FMemory::Memcpy(static_cast<void*>(this), &Other, sizeof(FSwagValue)); if (Type == EType::String) ++StrRep->Refs; }
+	FSwagValue(FSwagValue&& Other) noexcept { FMemory::Memcpy(static_cast<void*>(this), &Other, sizeof(FSwagValue)); Other.Type = EType::Null; }
 	FSwagValue& operator=(const FSwagValue& Other)
 	{
 		if (Other.Type == EType::String) ++Other.StrRep->Refs; // first: Other may be this, or share our string
 		Release();
-		Type = Other.Type;
-		Bits = Other.Bits;
+		FMemory::Memcpy(static_cast<void*>(this), &Other, sizeof(FSwagValue));
 		return *this;
 	}
 	FSwagValue& operator=(FSwagValue&& Other) noexcept
@@ -112,8 +113,7 @@ struct SWAGSCRIPTCORE_API FSwagValue
 		if (this != &Other)
 		{
 			Release();
-			Type = Other.Type;
-			Bits = Other.Bits;
+			FMemory::Memcpy(static_cast<void*>(this), &Other, sizeof(FSwagValue));
 			Other.Type = EType::Null;
 		}
 		return *this;
@@ -125,6 +125,11 @@ struct SWAGSCRIPTCORE_API FSwagValue
 	static FSwagValue MakeFloat(double V)               { FSwagValue R; R.Type = EType::Float;  R.F = V; return R; }
 	static FSwagValue MakeString(FString V)             { FSwagValue R; R.Type = EType::String; R.StrRep = new FSwagString{ MoveTemp(V) }; return R; }
 	static FSwagValue MakeDevice(FName Device)          { FSwagValue R; R.Type = EType::Device; R.NameIds[0] = SwagNames::Intern(Device); R.NameIds[1] = 0; return R; }
+	/**
+	 * A device the host knows by number, not by name: an entity, say. Swag never looks inside the number; the host
+	 * answers calls on it (ISwagHost::CallHandle), says whether it still exists and how it prints.
+	 */
+	static FSwagValue MakeHandle(uint64 Handle)         { FSwagValue R; R.Type = EType::Device; R.Aux = 1; R.Bits = Handle; return R; }
 	static FSwagValue MakeArray(FSwagArray* V)          { FSwagValue R; R.Type = EType::Array;  R.Array = V; return R; }
 	static FSwagValue MakeEnum(FName Enum, FName Value) { FSwagValue R; R.Type = EType::Enum;   R.NameIds[0] = SwagNames::Intern(Value); R.NameIds[1] = SwagNames::Intern(Enum); return R; }
 	static FSwagValue MakeStruct(FSwagArray* V)         { FSwagValue R; R.Type = EType::Struct; R.Array = V; return R; }
@@ -145,6 +150,9 @@ struct SWAGSCRIPTCORE_API FSwagValue
 	void SetBool(bool V)    { Release(); Type = EType::Bool;  I = 0; B = V; }
 
 	bool IsNull() const { return Type == EType::Null; }
+	bool IsHandle() const { return Type == EType::Device && Aux == 1; }
+	/** A handle device's number; 0 for anything else. */
+	uint64 GetHandle() const { return IsHandle() ? Bits : 0; }
 	bool IsNumber() const { return Type == EType::Int || Type == EType::Float; }
 	double AsDouble() const { return Type == EType::Int ? static_cast<double>(I) : F; }
 	/** A color's channel, 0 to 255: 0 red, 1 green, 2 blue, 3 alpha. */
@@ -152,7 +160,7 @@ struct SWAGSCRIPTCORE_API FSwagValue
 
 	/** A string's text; empty for anything else. */
 	const FString& GetString() const;
-	/** A device's name, or an enum value's member name; None for anything else. */
+	/** A named device's name, or an enum value's member name; None for anything else (handle devices included). */
 	const FName& GetName() const;
 	/** An enum value's type name; None for anything else. */
 	const FName& GetOwner() const;
@@ -174,6 +182,12 @@ private:
 };
 
 static_assert(sizeof(FSwagValue) == 16, "FSwagValue should stay a 16-byte tag + payload");
+
+/** How handle devices print (`print other`): the host's name for one while a runner works, else "#" and its number in hex. */
+namespace SwagHandles
+{
+	SWAGSCRIPTCORE_API FString Describe(uint64 Handle);
+}
 
 /** Named colors (red, warmwhite...) and #rrggbb text. Shared by the compiler, printing and the Blueprint bridge. */
 namespace SwagColor
@@ -199,6 +213,7 @@ struct FSwagArray
 {
 	TArray<FSwagValue> Items;
 	const FSwagStructType* Struct = nullptr;
+	const void* Owner = nullptr; // the runner whose heap it's on (values that cross to another runner are copied)
 	bool bMarked = false;
 	bool bMap = false;
 	TArray<int32> Slots; // map only: pair index, or -1 for an empty slot

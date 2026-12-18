@@ -23,7 +23,7 @@ enum class ESwagExpr : uint8
 enum class ESwagStmt : uint8
 {
 	Expr, Var, Assign, Block, If, While, Repeat, Break, Continue, Foreach, Return, Await,
-	Fn, When, Enum, Import, Struct
+	Fn, When, Enum, Import, Struct, Event, Emit
 };
 
 enum class ESwagUnary : uint8 { Neg, Not };
@@ -212,14 +212,33 @@ struct FSwagFnStmt : TSwagNode<FSwagStmt, ESwagStmt::Fn>
 	bool bAsync = false;
 };
 
-/** when lamp.toggled ... (also spelled `on`) */
+/** when lamp.toggled ... (also spelled `on`) / when me.hit(other) / when me.enter(Player p) */
 struct FSwagWhenStmt : TSwagNode<FSwagStmt, ESwagStmt::When>
 {
 	using TSwagNode::TSwagNode;
 	FString Device;      // empty for the computer's own events: when tick, on begin
 	FString Event;
 	FSwagSpan DeviceSpan;
+	TArray<FSwagParam> Params; // the event's values it takes, in order (a device type filters: only Players)
+	bool bParams = false;      // written with ( ), even empty
 	TUniquePtr<FSwagBlockStmt> Body;
+};
+
+/** event opened(Entity by): something this script's device can announce, and the values that come with it. */
+struct FSwagEventStmt : TSwagNode<FSwagStmt, ESwagStmt::Event>
+{
+	using TSwagNode::TSwagNode;
+	FString Name;
+	TArray<FSwagParam> Params;
+};
+
+/** emit opened(who): announce one of this script's events (only its own, so each event has one place it comes from). */
+struct FSwagEmitStmt : TSwagNode<FSwagStmt, ESwagStmt::Emit>
+{
+	using TSwagNode::TSwagNode;
+	FString Event;
+	FSwagSpan EventSpan;
+	TArray<FSwagExprPtr> Args;
 };
 
 /** enum Mode {Off, Low, High} */
@@ -267,9 +286,9 @@ struct FSwagAst
 /** Top-level declaration, for the outline / zoomed-out LOD. */
 struct FSwagSymbol
 {
-	enum class EKind : uint8 { Variable, Arg, Function, Handler, Enum, Struct };
+	enum class EKind : uint8 { Variable, Arg, Function, Handler, Enum, Struct, Event };
 	EKind Kind = EKind::Variable;
-	FString Label; // "void blink(int times)", "arg int brightness", "when lamp.toggled", "count"
+	FString Label; // "void blink(int times)", "arg int brightness", "when lamp.toggled", "event opened(Entity by)", "count"
 	FSwagSpan Span;
 };
 

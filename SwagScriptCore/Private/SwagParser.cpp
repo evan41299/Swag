@@ -146,7 +146,7 @@ private:
 			case ESwagTok::RBrace:  case ESwagTok::Dedent:  case ESwagTok::Indent:
 			case ESwagTok::If:      case ESwagTok::While:   case ESwagTok::Foreach: case ESwagTok::Return:
 			case ESwagTok::Arg:     case ESwagTok::When:    case ESwagTok::Enum:    case ESwagTok::Fn:
-			case ESwagTok::Await:
+			case ESwagTok::Await:   case ESwagTok::Event:   case ESwagTok::Emit:
 				return;
 			default:
 				Advance();
@@ -260,6 +260,8 @@ private:
 		case ESwagTok::Struct:  S = StructStatement(); break;
 		case ESwagTok::Include: S = IncludeStatement(); break;
 		case ESwagTok::Fn:      S = FunctionStatement(false); break;
+		case ESwagTok::Event:   S = EventStatement(); break;
+		case ESwagTok::Emit:    S = EmitStatement(); break;
 		case ESwagTok::Async:
 			Advance();
 			if (Check(ESwagTok::Fn) || ScanDeclaration(Cur) == EDecl::Function) S = FunctionStatement(true);
@@ -518,7 +520,7 @@ private:
 		Node->Name = Name.Text;
 		Node->bArg = true;
 		if (Match(ESwagTok::Eq) || Match(ESwagTok::Is)) Node->Init = Expression();
-		else ErrorAt(Peek(), FString::Printf(TEXT("An arg needs a default value, like: arg %s = 0"), *Name.Text));
+		else if (!Type.IsSet()) ErrorAt(Peek(), FString::Printf(TEXT("An arg needs a type or a default value, like: arg %s = 0, or arg int %s"), *Name.Text, *Name.Text));
 		EndStatement();
 		return MoveTemp(Node);
 	}
@@ -532,6 +534,8 @@ private:
 			Node->Device = TEXT("me"); // SwagEvents::MeDevice (the parser doesn't depend on the compiler)
 			Expect(ESwagTok::Dot, TEXT("Expected '.' and an event after 'me', like: when me.hit"));
 			Node->Event = Expect(ESwagTok::Ident, TEXT("Expected an event name after '.'")).Text;
+			if (bPanic) return nullptr;
+			HandlerParams(*Node);
 			if (bPanic) return nullptr;
 			Node->Body = Body(false);
 			return MoveTemp(Node);
@@ -548,7 +552,66 @@ private:
 			Node->Event = First.Text;  // when tick / on begin: the computer's own events
 		}
 		if (bPanic) return nullptr;
+		HandlerParams(*Node);
+		if (bPanic) return nullptr;
 		Node->Body = Body(false);
+		return MoveTemp(Node);
+	}
+
+	/** (other) / (Player p, contact) after a handler's event: the values it takes. */
+	void HandlerParams(FSwagWhenStmt& Node)
+	{
+		if (!Match(ESwagTok::LParen)) return;
+		Node.bParams = true;
+		if (!Check(ESwagTok::RParen))
+		{
+			do { Node.Params.Add(Parameter()); } while (!bPanic && Match(ESwagTok::Comma));
+		}
+		Expect(ESwagTok::RParen, TEXT("Expected ')' after the event's values, like: when me.hit(other)"));
+	}
+
+	/** event opened(Entity by) / event reset() / event reset */
+	FSwagStmtPtr EventStatement()
+	{
+		auto Node = MakeUnique<FSwagEventStmt>(Advance().Span);
+		Node->Name = Expect(ESwagTok::Ident, TEXT("Expected the event's name, like: event opened(Entity by)")).Text;
+		if (bPanic) return nullptr;
+		if (Match(ESwagTok::LParen))
+		{
+			if (!Check(ESwagTok::RParen))
+			{
+				do { Node->Params.Add(Parameter()); } while (!bPanic && Match(ESwagTok::Comma));
+			}
+			Expect(ESwagTok::RParen, TEXT("Expected ')' after the event's values"));
+			if (bPanic) return nullptr;
+		}
+		EndStatement();
+		return MoveTemp(Node);
+	}
+
+	/** emit opened(who) / emit reset */
+	FSwagStmtPtr EmitStatement()
+	{
+		auto Node = MakeUnique<FSwagEmitStmt>(Advance().Span);
+		const FSwagToken& Name = Expect(ESwagTok::Ident, TEXT("Expected one of this script's events, like: emit opened(me)"));
+		Node->Event = Name.Text;
+		Node->EventSpan = Name.Span;
+		if (bPanic) return nullptr;
+		if (Match(ESwagTok::LParen))
+		{
+			if (!Check(ESwagTok::RParen))
+			{
+				do
+				{
+					FSwagExprPtr Arg = Expression();
+					if (!Arg) return nullptr;
+					Node->Args.Add(MoveTemp(Arg));
+				} while (Match(ESwagTok::Comma));
+			}
+			Expect(ESwagTok::RParen, TEXT("Expected ')' after the event's values"));
+			if (bPanic) return nullptr;
+		}
+		EndStatement();
 		return MoveTemp(Node);
 	}
 

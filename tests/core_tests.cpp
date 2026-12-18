@@ -127,6 +127,390 @@ static std::vector<std::string> Run(const char* Name, const char* Source, int Ti
 	return Out;
 }
 
+
+// ---- devices that are scripts: handles, calls between programs, events with values ---------------------
+
+/**
+ * A tiny game: entities known by number (handle devices), each with a name, a type and maybe a script. Types are
+ * Entity (built-ins: ping, name, hp) plus whatever each script offers (Swag::Interface), like the engine does.
+ */
+struct FWorld : ISwagSchema, ISwagHost
+{
+	struct FThing
+	{
+		std::string Name, Type; // Type: the script's type ("Door"), or "Entity" for a plain one
+		TSharedPtr<FSwagRunner> Runner;
+		int64 Hp = 10;
+		bool bAlive = true;
+	};
+	std::map<uint64, FThing> Things;
+	std::map<std::string, std::string> Sources; // type -> script source
+	std::vector<std::string> Log;
+
+	static FSwagTypeInfo EntityInfo()
+	{
+		FSwagTypeInfo T;
+		FSwagFunctionInfo Ping; Ping.Name = FName("ping"); Ping.ReturnType = "int"; T.Functions.Add(Ping);
+		FSwagFunctionInfo Name; Name.Name = FName("getName"); Name.ReturnType = "text"; T.Functions.Add(Name);
+		FSwagFunctionInfo Hp; Hp.Name = FName("getHp"); Hp.ReturnType = "int"; T.Functions.Add(Hp);
+		FSwagEventInfo Hit; Hit.Name = FName("hit"); FSwagParamInfo Other; Other.Name = FName("other"); Other.TypeName = "Entity"; Hit.Params.Add(Other); T.Events.Add(Hit);
+		return T;
+	}
+	bool DescribeType(FName Type, FSwagTypeInfo& Out) const override
+	{
+		Out = EntityInfo();
+		if (FRoom::Lower(Type.S) == "entity") return true;
+		for (auto& [Name, Source] : Sources)
+		{
+			if (FRoom::Lower(Name) != FRoom::Lower(Type.S)) continue;
+			TArray<FSwagDiagnostic> D;
+			const FSwagTypeInfo Script = Swag::Interface(Swag::Parse(FStringView(std::string_view(Source)), FSwagDialect(), D));
+			Out.Functions.Append(Script.Functions);
+			Out.Events.Append(Script.Events);
+			return true;
+		}
+		return false;
+	}
+	FName SelfType() const override { return FName("Entity"); }
+	bool HasClosedTypes() const override { return true; }
+	bool HasDevice(FName) const override { return false; }
+	void DeviceNames(TArray<FName>&) const override {}
+	int32 MethodArity(FName, FName) const override { return INDEX_NONE; }
+	void MethodNames(FName, TArray<FName>&) const override {}
+
+	bool CallMethod(FName D, FName, TConstArrayView<FSwagValue>, FSwagValue&, FString& Err) override { Err = FString::Printf("no device %s", D.S.c_str()); return false; }
+	bool IsDeviceAlive(FName) const override { return false; }
+	void Print(const FString& T) override { Log.push_back("print: " + T.S); }
+	void RuntimeError(const FSwagDiagnostic& E) override { Log.push_back("RUNTIME " + E.Message.S); }
+
+	bool CallHandle(uint64 H, FName M, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Err) override
+	{
+		auto It = Things.find(H);
+		if (It == Things.end() || !It->second.bAlive) { Err = "That entity is gone"; return false; }
+		FThing& T = It->second;
+		if (T.Runner)
+		{
+			const FSwagProgram& P = T.Runner->GetProgram();
+			FName Fn = M;
+			if (P.FindExport(Fn) == INDEX_NONE && Args.Num() == 0) Fn = FName(("get" + M.S).c_str());
+			if (P.FindExport(Fn) != INDEX_NONE)
+			{
+				if (T.Runner->Call(Fn, Args, Out, Err, *this)) return true;
+				Err = FString::Printf("%s (%s)", Err.S.c_str(), T.Type.c_str());
+				return false;
+			}
+		}
+		const std::string Method = FRoom::Lower(M.S);
+		if (Method == "ping") { Out = FSwagValue::MakeInt(7); return true; }
+		if (Method == "name" || Method == "getname") { Out = FSwagValue::MakeString(FString(T.Name)); return true; }
+		if (Method == "hp" || Method == "gethp") { Out = FSwagValue::MakeInt(T.Hp); return true; }
+		Err = FString::Printf("'%s' has no function '%s'", T.Name.c_str(), M.S.c_str());
+		return false;
+	}
+	bool IsHandleAlive(uint64 H) const override { auto It = Things.find(H); return It != Things.end() && It->second.bAlive; }
+	FString DescribeHandle(uint64 H) const override { auto It = Things.find(H); return It == Things.end() ? FString("?") : FString(It->second.Name); }
+	FSwagValue FindDevice(const FString& Name) override
+	{
+		for (auto& [H, T] : Things) if (T.bAlive && T.Name == Name.S) return FSwagValue::MakeHandle(H);
+		return FSwagValue();
+	}
+	bool EmitEvent(const FSwagValue& Device, FName Event, TConstArrayView<FSwagValue> Args, FString&) override
+	{
+		for (auto& [H, T] : Things) if (T.Runner) T.Runner->Emit(Device, Event, Args, *this); // a real game indexes listeners
+		return true;
+	}
+	bool IsDeviceOfType(const FSwagValue& V, FName Type) const override
+	{
+		auto It = Things.find(V.GetHandle());
+		return It != Things.end() && (FRoom::Lower(Type.S) == "entity" || FRoom::Lower(It->second.Type) == FRoom::Lower(Type.S));
+	}
+
+	/** Compiles Type's script (errors into Log) and puts it on a new entity; returns its handle (0 if it didn't compile). */
+	uint64 Spawn(const std::string& Name, const std::string& Type, TArray<FSwagValue> ArgValues = {})
+	{
+		const uint64 H = 0x1000 + Things.size();
+		FThing& T = Things[H];
+		T.Name = Name;
+		T.Type = Type;
+		if (Type == "Entity") return H;
+		FSwagCompileResult R = Swag::Compile(FStringView(std::string_view(Sources[Type])), FSwagDialect(), *this, nullptr, FString("/" + Type + ".swag"));
+		for (auto& D : R.Diagnostics) Log.push_back(Type + ": " + D.ToString().S);
+		if (!R.Program) return 0;
+		FSwagRunInputs In;
+		In.Me = FSwagValue::MakeHandle(H);
+		In.Args = MoveTemp(ArgValues);
+		T.Runner = MakeShared<FSwagRunner>(R.Program.ToSharedRef(), FSwagRunnerLimits(), In);
+		return H;
+	}
+	void Tick(int N = 1)
+	{
+		for (int i = 0; i < N; ++i)
+			for (auto& [H, T] : Things) if (T.Runner && T.bAlive && !T.Runner->HasFailed()) T.Runner->Tick(0.1, 3000, *this);
+	}
+	std::vector<std::string> Diagnose(const std::string& Type)
+	{
+		std::vector<std::string> Out;
+		for (auto& D : Swag::Compile(FStringView(std::string_view(Sources[Type])), FSwagDialect(), *this, nullptr, FString("/x.swag")).Diagnostics) Out.push_back(D.ToString().S);
+		for (auto& L : Out) printf("  %s\n", L.c_str());
+		return Out;
+	}
+	void Dump(const char* Title) { printf("== %s\n", Title); for (auto& L : Log) printf("  %s\n", L.c_str()); }
+};
+
+static void ScriptDevices()
+{
+	// A door any script can open; it says who opened it, and tells everyone listening.
+	const std::string Door = R"(
+event opened(Entity by)
+bool isOpen = false
+int opens = 0
+
+Entity open(Entity by)
+    if isOpen
+        return null
+    isOpen = true
+    opens++
+    emit opened(by)
+    return by
+
+void close()
+    isOpen = false
+
+bool getIsOpen()
+    return isOpen
+
+int[] history()
+    return [opens, opens * 10]
+
+void _secret()
+    print "private"
+
+async void creak()
+    wait 1
+
+fn boom()
+    return 1 / 0
+
+fn forever()
+    while true
+        x = 1
+
+fn slow()
+    wait 1
+    return 1
+
+fn takes(xs)
+    return xs.count
+
+struct Point { int x }
+fn makePoint()
+    return Point(1)
+)";
+	const std::string Lever = R"(
+arg Door door
+arg int pulls = 1
+
+when tick
+    if pulls > 0
+        pulls -= 1
+        opener is door.open(me)
+        again is door.open(me)
+        print "opened by {opener}, open now {door.isOpen}, again gives {again}"
+        h is door.history()
+        junk = 0
+        while junk < 50
+            tmp = [1, 2, 3]
+            junk++
+        print "history {h} ping {door.ping()} name {door.name}"
+
+when door.opened(by)
+    print "heard: {door} opened by {by}"
+)";
+	{
+		FWorld W;
+		W.Sources["Door"] = Door;
+		W.Sources["Lever"] = Lever;
+		const uint64 D = W.Spawn("Front Door", "Door");
+		Expect(W.Spawn("Lever A", "Lever", { FSwagValue::MakeHandle(D) }) && D, "the door and the lever compile");
+		W.Tick(3);
+		W.Dump("script devices: calls with results, events with values");
+		Expect(Contains(W.Log, "print: opened by Lever A, open now true, again gives null"), "door.open(me) runs the door's function now and returns who opened it");
+		Expect(Contains(W.Log, "print: history [1, 10] ping 7 name Front Door"), "an array from another script's heap survives GC; built-ins and getters still work");
+		Expect(Contains(W.Log, "print: heard: Front Door opened by Lever A"), "emit opened(by) reaches `when door.opened(by)` with the value");
+		Expect(!Contains(W.Log, "RUNTIME"), "...with no errors");
+	}
+
+	// Typed handler parameters filter; handles print by name; a gone entity counts as missing for ?. and ??
+	{
+		FWorld W;
+		W.Sources["Door"] = Door;
+		W.Sources["Guard"] = R"(
+when me.hit(Door d)
+    print "a door hit me: {d}"
+when me.hit(other)
+    print "something hit me: {other}"
+when tick
+    target is find("Back Door")
+    print "found {target} valid {target.isValid}"
+    got is target?.open(me) ?? "nothing"
+    print "safe call gives {got}"
+)";
+		const uint64 G = W.Spawn("Guard", "Guard");
+		const uint64 D = W.Spawn("Back Door", "Door");
+		const uint64 Rock = W.Spawn("Rock", "Entity");
+		Expect(G && D, "the guard and the door compile");
+		if (!G || !D) { W.Dump("typed filters: didn't compile"); return; }
+		W.Things[G].Runner->Emit(FSwagValue::MakeHandle(G), FName("hit"), TConstArrayView<FSwagValue>(nullptr, 0), W);
+		const FSwagValue FromRock = FSwagValue::MakeHandle(Rock), FromDoor = FSwagValue::MakeHandle(D);
+		W.Things[G].Runner->Emit(FSwagValue::MakeHandle(G), FName("hit"), TConstArrayView<FSwagValue>(&FromRock, 1), W);
+		W.Things[G].Runner->Emit(FSwagValue::MakeHandle(G), FName("hit"), TConstArrayView<FSwagValue>(&FromDoor, 1), W);
+		W.Tick(2); // `when tick` starts the frame after `on begin`
+		W.Things[D].bAlive = false;
+		W.Tick(1);
+		W.Dump("typed filters, find, gone entities");
+		Expect(Contains(W.Log, "print: a door hit me: Back Door") && !Contains(W.Log, "print: a door hit me: Rock"), "when me.hit(Door d) only runs for doors");
+		Expect(Contains(W.Log, "print: something hit me: Rock") && Contains(W.Log, "print: something hit me: Back Door"), "an untyped parameter takes anything");
+		Expect(Contains(W.Log, "print: something hit me: null"), "an event without values still starts a handler that takes some (they're null)");
+		Expect(!Contains(W.Log, "print: a door hit me: null"), "...but not one whose typed parameter got no value");
+		Expect(Contains(W.Log, "print: found Back Door valid true") && Contains(W.Log, "print: safe call gives Guard"), "find gives a handle; ?. calls it");
+		Expect(Contains(W.Log, "print: safe call gives nothing") && Contains(W.Log, "print: found null valid false"), "a gone entity: find misses it, ?. and ?? skip it");
+	}
+
+	// await on a handle device; a device arg changed while running; what `when <variable>.event` listens to
+	{
+		FWorld W;
+		W.Sources["Door"] = Door;
+		W.Sources["Waiter"] = R"(
+arg Door door
+on begin
+    await door.opened
+    print "door opened, awaited"
+when door.opened(by)
+    print "handler for {door}"
+)";
+		const uint64 A = W.Spawn("Door A", "Door"), B = W.Spawn("Door B", "Door");
+		const uint64 Waiter = W.Spawn("Waiter", "Waiter", { FSwagValue::MakeHandle(A) });
+		FSwagRunner& R = *W.Things[Waiter].Runner;
+		W.Tick(1);
+		TArray<FSwagValue> Listened;
+		R.ListenedDevices(FName("opened"), Listened);
+		Expect(Listened.Num() == 1 && Listened[0].GetHandle() == A, "ListenedDevices: the variable's current device");
+		Expect(R.SetArg(FName("door"), FSwagValue::MakeHandle(B)) && !R.SetArg(FName("door"), FSwagValue::MakeInt(3)), "a device arg takes a device (or null), nothing else");
+		const FSwagValue Who = FSwagValue::MakeHandle(Waiter);
+		FSwagValue Ignored;
+		FString Err;
+		Expect(W.Things[A].Runner->Call(FName("open"), TConstArrayView<FSwagValue>(&Who, 1), Ignored, Err, W), "C++ can call a script function directly (Call outside any running script)");
+		W.Tick(1);
+		Expect(!Contains(W.Log, "print: handler for Door A"), "after the arg changed, door A's event isn't heard");
+		W.Things[B].Runner->Call(FName("open"), TConstArrayView<FSwagValue>(&Who, 1), Ignored, Err, W);
+		W.Tick(2);
+		W.Dump("await and changing device args");
+		Expect(Contains(W.Log, "print: handler for Door B") && Contains(W.Log, "print: door opened, awaited"), "door B's is, and the await (on the arg's new value) wakes");
+	}
+
+	// The compiler checks typed devices against what their scripts offer
+	{
+		FWorld W;
+		W.Sources["Door"] = Door;
+		W.Sources["Bad"] = R"(
+arg Door door
+arg Dor typo
+event rang(int times)
+door.opne(me)
+door.open()
+door.open(me, 2)
+door.creak()
+door._secret()
+x is door.open(me) + 1
+emit rung(1)
+emit rang("loud")
+when door.opend(by)
+    print by
+when door.opened(by, extra)
+    print by
+when me.hit(other)
+    print other.hp
+when me.rang(n)
+    print n
+when tick(x)
+    print x
+)";
+		const auto D = W.Diagnose("Bad");
+		printf("== typed devices: compile errors\n");
+		Expect(Contains(D, "There's no type called 'Dor'"), "an unknown type name is an error when the game knows every type");
+		Expect(Contains(D, "'door' is a Door, which has no function called 'opne' - did you mean 'open'?"), "a typo in another script's function");
+		Expect(Contains(D, "door.open() takes 1 argument, but got 0") && Contains(D, "door.open() takes 1 argument, but got 2"), "the number of values");
+		Expect(Contains(D, "creak() is async (it can wait), so other scripts can't call it"), "async functions can't be called from another script");
+		Expect(Contains(D, "has no function called '_secret'"), "_private functions aren't offered");
+		Expect(Contains(D, "'+' needs two numbers, but got Entity and int"), "the result's type comes from the other script");
+		Expect(Contains(D, "'rung' isn't one of this script's events - did you mean 'rang'?"), "emit only fires declared events");
+		Expect(Contains(D, "rang's 'times' is an int, so it can't hold a string"), "emit checks the values' types");
+		Expect(Contains(D, "'door' has no event called 'opend' - did you mean 'opened'?"), "a typo in an event name");
+		Expect(Contains(D, "door.opened gives 1 value, but this takes 2"), "a handler can't take more values than the event gives");
+		Expect(Contains(D, "'tick' has no values to take"), "the computer's own events have no values");
+		Expect(!Contains(D, "me.hit") && !Contains(D, "rang(n)") && !Contains(D, "other.hp"), "me's events: its type's and its own; their values are typed");
+
+		const FSwagTypeInfo Info = []
+		{
+			TArray<FSwagDiagnostic> Ignored;
+			return Swag::Interface(Swag::Parse(R"(
+event opened(Entity by, int times)
+int count(int a, int b = 2)
+    return a + b
+void _hidden()
+    print 1
+async void fade()
+    wait 1
+fn loose(x)
+    return x
+)", FSwagDialect(), Ignored));
+		}();
+		Expect(Info.Functions.Num() == 3 && Info.Events.Num() == 1, "Swag::Interface finds three functions and one event");
+		if (Info.Functions.Num() != 3 || Info.Events.Num() != 1) return;
+		Expect(Info.Functions.Num() == 3 && Info.Events.Num() == 1 && Info.Events[0].Params.Num() == 2 && Info.Events[0].Params[0].TypeName == "Entity",
+			"Swag::Interface lists functions (not _private) and events from the tree alone");
+		Expect(Info.Functions[0].RequiredParams == 1 && Info.Functions[0].ReturnType == "int" && Info.Functions[1].bAsync && Info.Functions[2].ReturnType == "any",
+			"...with defaults, return types and async");
+	}
+
+	// Errors in a called function go back to the caller, with both scripts' lines; the callee keeps running
+	{
+		FWorld W;
+		W.Sources["Door"] = Door;
+		W.Sources["Kicker"] = R"(
+arg Door door
+arg string what = "boom"
+on begin
+    if what == "boom" then door.boom()
+    if what == "forever" then door.forever()
+    if what == "slow" then door.slow()
+    if what == "struct" then door.makePoint()
+    if what == "array" then print "count {door.takes([1, 2, 3])}"
+)";
+		W.Sources["Bouncer"] = R"(
+arg Bouncer partner
+fn bounce(Bouncer other, int n)
+    return other.bounce(me, n + 1)
+on begin
+    if partner != null then partner.bounce(me, 0)
+)";
+		const uint64 D = W.Spawn("Door", "Door");
+		for (const char* What : { "boom", "forever", "slow", "struct", "array" })
+			W.Spawn(std::string("Kicker ") + What, "Kicker", { FSwagValue::MakeHandle(D), FSwagValue::MakeString(FString(What)) });
+		const uint64 B1 = W.Spawn("Bouncer 1", "Bouncer");
+		W.Spawn("Bouncer 2", "Bouncer", { FSwagValue::MakeHandle(B1) });
+		W.Tick(2);
+		W.Dump("errors across scripts");
+		Expect(Contains(W.Log, "RUNTIME Can't divide by zero\n    in boom(), line 30 (Door)\n    in when begin, line 5"), "an error inside door.boom() comes back to the caller with both scripts' lines");
+		Expect(Contains(W.Log, "forever() ran out of instructions"), "a called function shares the caller's instruction budget");
+		Expect(Contains(W.Log, "slow() waited, but a function another script calls has to finish right away"), "a called function can't wait");
+		Expect(Contains(W.Log, "Structs can't go from one script to another yet"), "structs don't cross between scripts");
+		Expect(Contains(W.Log, "print: count 3"), "an array goes to another script (copied onto its heap)");
+		Expect(Contains(W.Log, "Too many scripts calling each other (16 deep)"), "scripts calling each other forever stop at the limit");
+		Expect(!W.Things[D].Runner->HasFailed(), "the door keeps running after errors in functions others called");
+	}
+}
+
 int main()
 {
 	// 1. North star, low-symbol dialect (agent functions are stand-ins here: Damage is a script function)
@@ -1238,9 +1622,15 @@ show()
 		}
 	}
 	R = Run("args: no default", R"(
-arg int a
+arg a
 )", 1);
-	Expect(Contains(R, "An arg needs a default value, like: arg a = 0"), "default required");
+	Expect(Contains(R, "An arg needs a type or a default value"), "an untyped arg needs a default");
+	R = Run("args: typed, no default", R"(
+arg int a
+arg string s
+print "a={a} s=[{s}]"
+)", 1);
+	Expect(Contains(R, "print: a=0 s=[]"), "a typed arg without a default starts at its type's zero");
 	R = Run("args: mistakes", R"(
 arg int b = "x"
 arg c = [1, 2]
@@ -1490,6 +1880,7 @@ print m["k16"] ?? -1
 		Expect(Contains(M, "print: 54") && Contains(M, "print: 40") && Contains(M, "print: 20") && Contains(M, "print: 15") && Contains(M, "print: -1"), "a big map grows, survives GC and shrinks");
 	}
 
+	ScriptDevices();
 	printf("\n%s: %d failure(s)\n", Failures ? "FAILED" : "PASSED", Failures);
 	return Failures ? 1 : 0;
 }

@@ -12,22 +12,7 @@
  * an engine without reflection registers C++ lambdas in an FSwagNativeDevices table instead.
  */
 
-/** One input of a device function. */
-struct FSwagParamInfo
-{
-	FName Name;
-	FString TypeName;                                  // "int", "float", "true/false", "text", "color", or "unsupported value"
-	FSwagValue::EType Type = FSwagValue::EType::Null;  // what a typed word must become (SwagArgs::ParseWord); Null = any value
-};
-
-/** A device function's shape: what to pass, what comes back, and what it does. */
-struct FSwagFunctionInfo
-{
-	FName Name;
-	TArray<FSwagParamInfo> Params;
-	FString ReturnType; // empty = returns nothing
-	FString Tooltip;
-};
+/** FSwagParamInfo and FSwagFunctionInfo live in SwagCompiler.h: scripts describe their own functions with them too. */
 
 namespace SwagBindings
 {

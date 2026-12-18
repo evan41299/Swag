@@ -3,7 +3,10 @@
 #include "SwagPlatform.h"
 #include "SwagCompiler.h"
 
-/** What the VM needs from the game. Implemented by USwagScriptSubsystem. */
+/**
+ * What the VM needs from the game. Implemented by USwagScriptSubsystem.
+ * Only the first four are required; the rest have defaults, so a game that names every device keeps working.
+ */
 class ISwagHost
 {
 public:
@@ -14,6 +17,34 @@ public:
 	virtual void Print(const FString& Text) = 0;
 	/** The program stops after this; Error.Message includes the call stack. */
 	virtual void RuntimeError(const FSwagDiagnostic& Error) = 0;
+
+	// ---- handle devices (FSwagValue::MakeHandle): things the game knows by number, like entities ----
+
+	/** Handle.Method(Args): a built-in function, or a function of the script running on it (FSwagRunner::Call). */
+	virtual bool CallHandle(uint64 Handle, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& OutResult, FString& OutError)
+	{
+		OutError = TEXT("This game has no devices like that");
+		return false;
+	}
+	/** Is it still there? A handle that isn't counts as missing for ?. ?? and isValid. */
+	virtual bool IsHandleAlive(uint64 Handle) const { return false; }
+	/** How it prints (`print other`). */
+	virtual FString DescribeHandle(uint64 Handle) const { return FString::Printf(TEXT("#%016llx"), static_cast<unsigned long long>(Handle)); }
+
+	/** `find "name"`: the device with that name, or null. The default looks for a named device. */
+	virtual FSwagValue FindDevice(const FString& Name) { return IsDeviceAlive(FName(*Name)) ? FSwagValue::MakeDevice(FName(*Name)) : FSwagValue(); }
+
+	/**
+	 * `emit opened(by)` in a program whose `me` is Device: start every program's `when <device>.opened` handlers
+	 * (FSwagRunner::Emit on each listener). Args are only valid during the call.
+	 */
+	virtual bool EmitEvent(const FSwagValue& Device, FName Event, TConstArrayView<FSwagValue> Args, FString& OutError)
+	{
+		OutError = TEXT("This game doesn't let scripts announce events");
+		return false;
+	}
+	/** Is Device of Type? A handler parameter with a type (`when me.enter(Player p)`) only runs for those. */
+	virtual bool IsDeviceOfType(const FSwagValue& Device, FName Type) const { return true; }
 };
 
 /** The in-game PC's hardware, as seen by scripts. */
@@ -21,6 +52,8 @@ struct FSwagRunnerLimits
 {
 	int32 MaxCallDepth = 200;         // calls inside calls before "too much recursion"
 	int32 MaxHeapCells = 64 * 1024;   // RAM: arrays plus their items
+	int32 MaxScriptCalls = 16;        // programs calling programs (a lever calls a door that calls...) before it's refused
+	int32 CallBudget = 10000;         // instructions for a Call made from outside any running program
 };
 
 /** Where one fiber is: for the running-line highlight and the debugger. */
@@ -175,6 +208,28 @@ public:
 	void Emit(FName Device, FName Event);
 
 	/**
+	 * The same for any device (named or a handle), with the event's values: a handler declared with parameters
+	 * (`when me.hit(other)`) gets the first ones in order. A parameter with a device type (`Player p`) is a filter:
+	 * the handler only runs when Host.IsDeviceOfType says the value is one. Values from another program's heap
+	 * (arrays, maps) are copied onto this one's.
+	 */
+	void Emit(const FSwagValue& Device, FName Event, TConstArrayView<FSwagValue> Args, ISwagHost& Host);
+
+	/**
+	 * Runs an exported function to the end, now: another program calling `door.open(who)`. It gets a fresh call
+	 * stack and shares this program's globals; `me` is this program's. While another program is running (its host
+	 * call is what led here), the instructions come out of that program's budget and its calls count toward
+	 * MaxScriptCalls; otherwise the call gets Limits.CallBudget. The result is copied onto the calling program's
+	 * heap. False, Error set, if there's no such function, it's async or waits, it runs out of instructions, or it
+	 * fails - its error then carries its own call stack, and this program keeps running.
+	 */
+	bool Call(FName Function, TConstArrayView<FSwagValue> Args, FSwagValue& OutResult, FString& OutError, ISwagHost& Host);
+	const FSwagProgram& GetProgram() const { return *Program; }
+
+	/** The devices `when <variable>.Event` handlers listen to right now (their variables' current values). */
+	void ListenedDevices(FName Event, TArray<FSwagValue>& Out) const;
+
+	/**
 	 * Gives a running program's arg a new value now (live tuning, e.g. an editor's inspector during play).
 	 * Value must already be the arg's type (Default's); a host converts its own values, SwagArgs converts words.
 	 * False, changing nothing, if there's no such arg or the type differs.
@@ -208,8 +263,17 @@ public:
 	FSwagArray* HostAlloc(TArray<FSwagValue>&& Items);
 
 private:
-	/** Host.CallMethod with this runner as SwagHeap's target; false (Error set) on failure. */
-	bool CallHost(ISwagHost& Host, FName Device, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Error);
+	struct FHostResult
+	{
+		bool bOk;
+		int32 Budget; // what's left of the caller's budget (a call into another program spends it)
+	};
+	/** Device.Method through the host (CallMethod or CallHandle), with this runner as SwagHeap's target; false (Error set) on failure. */
+	FHostResult CallHost(ISwagHost& Host, const FSwagValue& Device, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Error, int32 Budget);
+	/** A value made by another runner, made safe to keep here: arrays and maps are copied onto this heap. False (Error set) if it can't be. */
+	bool Import(const FSwagValue& In, FSwagValue& Out, FString& Error, int32 Depth = 0);
+	/** Null, or a handle device the host says is gone: what ?. and ?? skip. */
+	static bool Missing(const FSwagValue& V, ISwagHost& Host) { return V.IsNull() || (V.IsHandle() && !Host.IsHandleAlive(V.Bits)); }
 	struct FFrame
 	{
 		int32 ReturnPc;
@@ -224,8 +288,11 @@ private:
 		double WakeAt = 0.0;
 		bool bDone = false;
 		bool bAwaiting = false;    // paused in `await` until AwaitDevice emits AwaitEvent
-		FName AwaitDevice;
+		bool bCall = false;        // running a Call for another program: errors go back to it instead of stopping this one
+		FSwagValue AwaitDevice;    // null: the computer's own event (await tick)
 		FName AwaitEvent;
+		FSwagValue Result;         // bCall: what the function returned
+		FString Error;             // bCall: why it failed (empty if it didn't)
 		int32 Handler = INDEX_NONE; // which `when` started this fiber (a tick handler still running isn't started again)
 		FSwagStack Stack;          // every call's registers, back to back
 		TArray<FFrame> Frames;     // callers to return to
@@ -263,6 +330,7 @@ private:
 	FSwagValue Me;                           // `me` for the whole program (FSwagRunInputs)
 	TArray<FFiber> Fibers;
 	TArray<FFiber> Pending;                  // spawned mid-tick; merged next tick so Fibers never reallocates under a running fiber
+	TArray<FFiber*> CallFibers;              // Calls in progress (fibers on the C++ stack): roots for the collector
 	TArray<TUniquePtr<FSwagArray>> Heap;     // every array; unreachable ones are freed between ticks
 	int32 HeapCells = 0;
 	TArray<FSwagValue> HostPins;             // collections a host call made: roots until it returns

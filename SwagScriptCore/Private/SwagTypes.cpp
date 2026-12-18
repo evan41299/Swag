@@ -118,7 +118,7 @@ const FString& FSwagValue::GetString() const
 
 const FName& FSwagValue::GetName() const
 {
-	return Type == EType::Device || Type == EType::Enum ? SwagNames::Get(NameIds[0]) : SwagNames::Get(0);
+	return (Type == EType::Device && !IsHandle()) || Type == EType::Enum ? SwagNames::Get(NameIds[0]) : SwagNames::Get(0);
 }
 
 const FName& FSwagValue::GetOwner() const
@@ -142,7 +142,7 @@ bool FSwagValue::EqualsDepth(const FSwagValue& Other, int32 Depth) const
 	{
 	case EType::Bool:   return B == Other.B;
 	case EType::String: return StrRep == Other.StrRep || StrRep->Text.Equals(Other.StrRep->Text, ESearchCase::CaseSensitive);
-	case EType::Device: return NameIds[0] == Other.NameIds[0]; // interned: same id = same name
+	case EType::Device: return Aux == Other.Aux && (IsHandle() ? Bits == Other.Bits : NameIds[0] == Other.NameIds[0]); // names are interned: same id = same name
 	case EType::Array:  return Array == Other.Array;
 	case EType::Map:    return Array == Other.Array;
 	case EType::Enum:   return NameIds[0] == Other.NameIds[0] && NameIds[1] == Other.NameIds[1];
@@ -175,7 +175,7 @@ FString FSwagValue::ToStringDepth(int32 Depth) const
 	case EType::Int:    return FString::Printf(TEXT("%lld"), static_cast<long long>(I));
 	case EType::Float:  return FString::SanitizeFloat(F);
 	case EType::String: return StrRep->Text;
-	case EType::Device: return GetName().ToString();
+	case EType::Device: return IsHandle() ? SwagHandles::Describe(Bits) : GetName().ToString();
 	case EType::Enum:   return GetOwner().ToString() + TEXT(".") + GetName().ToString();
 	case EType::Color:
 	{
@@ -284,7 +284,7 @@ namespace
 		{
 		case EType::Int:    return MixHash(static_cast<uint64>(Key.I));
 		case EType::Bool:   return Key.B ? 0x9e3779b97f4a7c15ULL : 0x7f4a7c159e3779b9ULL;
-		case EType::Device: return MixHash(0xd1ceULL << 40 ^ Key.NameIds[0]);
+		case EType::Device: return Key.IsHandle() ? MixHash(Key.Bits ^ 0x6a09e667f3bcc909ULL) : MixHash(0xd1ceULL << 40 ^ Key.NameIds[0]);
 		case EType::Enum:   return MixHash(static_cast<uint64>(Key.NameIds[1]) << 32 | Key.NameIds[0]);
 		case EType::String:
 		{

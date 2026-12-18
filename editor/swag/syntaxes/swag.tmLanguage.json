@@ -67,9 +67,9 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.swag", "match": "(?i)\\b(if|else|while|foreach|in|return|then|do|when|on|await|import|include|as|repeat|break|continue)\\b" },
+        { "name": "keyword.control.swag", "match": "(?i)\\b(if|else|while|foreach|in|return|then|do|when|on|await|emit|import|include|as|repeat|break|continue)\\b" },
         { "name": "keyword.operator.word.swag", "match": "(?i)\\b(and|or|not|is|are)\\b" },
-        { "name": "storage.modifier.swag", "match": "(?i)\\b(async)\\b" },
+        { "name": "storage.modifier.swag", "match": "(?i)\\b(async|event)\\b" },
         { "name": "storage.type.swag", "match": "(?i)\\b(void|auto|var|int|float|bool|string|color|fn|function)\\b" },
         { "name": "constant.language.swag", "match": "(?i)\\b(true|false|null)\\b" },
         { "name": "support.constant.event.swag", "match": "(?i)(?<=\\b(?:when|on|await)\\s)(begin|tick)\\b" },

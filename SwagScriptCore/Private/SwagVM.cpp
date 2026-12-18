@@ -91,12 +91,43 @@ bool Arithmetic(ESwagOp Op, const FSwagValue& A, const FSwagValue& B, FSwagValue
 	}
 }
 
+/**
+ * The chain of programs calling programs on this thread (FSwagRunner::Call): the instruction budget they share and
+ * how deep it goes. Active while a running program's host call is in progress, so a Call made from there knows it
+ * is spending that program's instructions.
+ */
+struct FCallChain
+{
+	int32 Budget = 0;
+	int32 Depth = 0;
+	bool bActive = false;
+};
+thread_local FCallChain GChain;
+
+thread_local ISwagHost* GDescribeHost = nullptr; // SwagHandles::Describe asks it while a runner works
+thread_local FSwagRunner* GHostRunner = nullptr;  // whose host call is running on this thread (SwagHeap, Call's result)
+
+/** Puts Host in GDescribeHost for a scope (nests). */
+struct FDescribeScope
+{
+	ISwagHost* Previous;
+	explicit FDescribeScope(ISwagHost& Host) : Previous(GDescribeHost) { GDescribeHost = &Host; }
+	~FDescribeScope() { GDescribeHost = Previous; }
+	FDescribeScope(const FDescribeScope&) = delete;
+	FDescribeScope& operator=(const FDescribeScope&) = delete;
+};
+
 FString NotABool(const FSwagValue& V)
 {
 	if (V.IsNumber()) return FString::Printf(TEXT("Conditions must be true or false, but this is %s - compare it, like: x > 0"), *V.Described());
 	if (V.IsNull()) return TEXT("Conditions must be true or false, but this is null - to check for null use: x != null");
 	return FString::Printf(TEXT("Conditions must be true or false, but this is %s"), *V.Described());
 }
+}
+
+FString SwagHandles::Describe(uint64 Handle)
+{
+	return GDescribeHost ? GDescribeHost->DescribeHandle(Handle) : FString::Printf(TEXT("#%016llx"), static_cast<unsigned long long>(Handle));
 }
 
 FSwagRunner::~FSwagRunner() = default;
@@ -124,7 +155,8 @@ bool FSwagRunner::SetArg(FName Name, const FSwagValue& Value)
 	for (const FSwagArgSpec& Arg : Program->Args)
 	{
 		if (Arg.Name != Name) continue;
-		if (Value.Type != Arg.Default.Type) return false;
+		const bool bDevice = Arg.Type == FSwagValue::EType::Device;
+		if (bDevice ? !(Value.IsNull() || Value.Type == FSwagValue::EType::Device) : Value.Type != Arg.Type) return false;
 		Globals[Arg.Global] = Value;
 		return true;
 	}
@@ -137,21 +169,65 @@ FSwagRunner::FFiber& FSwagRunner::StartHandler(int32 Index)
 	FFiber& New = Pending.AddDefaulted_GetRef();
 	New.Pc = H.Entry;
 	New.Handler = Index;
-	New.Stack.SetNum(H.FrameSize); // its registers, all null
+	New.Stack.SetNum(FMath::Max(H.FrameSize, H.Arity)); // its registers, all null (parameters filled in by Emit)
 	return New;
 }
 
 void FSwagRunner::Emit(FName Device, FName Event)
 {
-	const bool bIsMe = Me.Type == FSwagValue::EType::Device && Me.GetName() == Device;
+	struct FQuiet final : ISwagHost // no values come with this kind of event, so nothing is asked of a host
+	{
+		bool CallMethod(FName, FName, TConstArrayView<FSwagValue>, FSwagValue&, FString&) override { return false; }
+		bool IsDeviceAlive(FName) const override { return false; }
+		void Print(const FString&) override {}
+		void RuntimeError(const FSwagDiagnostic&) override {}
+	} Quiet;
+	Emit(FSwagValue::MakeDevice(Device), Event, TConstArrayView<FSwagValue>(nullptr, 0), Quiet);
+}
+
+void FSwagRunner::Emit(const FSwagValue& Device, FName Event, TConstArrayView<FSwagValue> Args, ISwagHost& Host)
+{
+	const FDescribeScope Describing(Host);
+	const bool bIsMe = Me.Type == FSwagValue::EType::Device && Me.Equals(Device);
+	const FName DeviceName = Device.GetName(); // None for a handle
 	for (int32 i = 0; i < Program->Handlers.Num(); ++i)
 	{
 		const FSwagHandler& H = Program->Handlers[i];
-		if (H.Event == Event && (H.Device == Device || (bIsMe && H.Device == SwagEvents::MeDevice))) StartHandler(i);
+		if (H.Event != Event || H.Device.IsNone()) continue; // the computer's own events start in Tick
+		const bool bMatch = H.Global != INDEX_NONE ? Globals[H.Global].Type == FSwagValue::EType::Device && Globals[H.Global].Equals(Device)
+			: H.Device == SwagEvents::MeDevice ? bIsMe
+			: !DeviceName.IsNone() && H.Device == DeviceName;
+		if (!bMatch) continue;
+
+		// Typed parameters are filters: `when me.enter(Player p)` only for players (a value the event didn't give isn't one)
+		const int32 Given = FMath::Min(H.Arity, Args.Num());
+		bool bPass = true;
+		for (int32 p = 0; p < H.Filters.Num() && bPass; ++p)
+		{
+			if (!H.Filters[p].IsNone()) bPass = p < Given && Args[p].Type == FSwagValue::EType::Device && Host.IsDeviceOfType(Args[p], H.Filters[p]);
+		}
+		if (!bPass) continue;
+
+		TArray<FSwagValue> Values; // onto this heap first: StartHandler may move Pending, and Args may live on another runner's heap
+		for (int32 p = 0; p < Given; ++p)
+		{
+			FSwagValue Value;
+			FString Error;
+			if (!Import(Args[p], Value, Error))
+			{
+				Host.RuntimeError({ { 0, 0, 0 }, FString::Printf(TEXT("when %s.%s: %s"), *H.Device.ToString(), *Event.ToString(), *Error) });
+				bPass = false;
+				break;
+			}
+			Values.Add(MoveTemp(Value));
+		}
+		if (!bPass) continue;
+		FFiber& New = StartHandler(i);
+		for (int32 p = 0; p < Values.Num(); ++p) New.Stack[p] = MoveTemp(Values[p]);
 	}
 	auto Wake = [&](FFiber& F)
 	{
-		if (F.bAwaiting && F.AwaitDevice == Device && F.AwaitEvent == Event)
+		if (F.bAwaiting && F.AwaitEvent == Event && F.AwaitDevice.Type == FSwagValue::EType::Device && F.AwaitDevice.Equals(Device))
 		{
 			F.bAwaiting = false;
 			F.WakeAt = 0.0;
@@ -159,6 +235,108 @@ void FSwagRunner::Emit(FName Device, FName Event)
 	};
 	for (FFiber& F : Fibers) Wake(F);
 	for (FFiber& F : Pending) Wake(F);
+}
+
+bool FSwagRunner::Call(FName Function, TConstArrayView<FSwagValue> Args, FSwagValue& OutResult, FString& OutError, ISwagHost& Host)
+{
+	const FDescribeScope Describing(Host);
+	const int32 Index = Program->FindExport(Function);
+	if (Index == INDEX_NONE) { OutError = FString::Printf(TEXT("There's no function called '%s' to call"), *Function.ToString()); return false; }
+	const FSwagFunction& Fn = Program->Functions[Index];
+	if (bFailed) { OutError = FString::Printf(TEXT("Can't call %s(): that script stopped with an error"), *Fn.Name.ToString()); return false; }
+	if (Fn.bAsync) { OutError = FString::Printf(TEXT("%s() is async (it can wait), so another script can't call it - it would have to finish right away"), *Fn.Name.ToString()); return false; }
+	if (Args.Num() < Fn.Required || Args.Num() > Fn.Arity)
+	{
+		OutError = Fn.Required == Fn.Arity
+			? FString::Printf(TEXT("%s() takes %d argument%s, but got %d"), *Fn.Name.ToString(), Fn.Arity, Fn.Arity == 1 ? TEXT("") : TEXT("s"), Args.Num())
+			: FString::Printf(TEXT("%s() takes %d to %d arguments, but got %d"), *Fn.Name.ToString(), Fn.Required, Fn.Arity, Args.Num());
+		return false;
+	}
+	if (GChain.Depth >= Limits.MaxScriptCalls)
+	{
+		OutError = FString::Printf(TEXT("Too many scripts calling each other (%d deep) - are two scripts calling each other forever?"), GChain.Depth);
+		return false;
+	}
+
+	// A fiber of its own on the C++ stack: the function, its arguments (copied onto this heap) and defaults.
+	FFiber Call;
+	Call.bCall = true;
+	Call.Pc = Fn.Entry;
+	CallFibers.Add(&Call); // a root while it runs, and while its arguments are imported
+	struct FUnroot
+	{
+		TArray<FFiber*>& List;
+		FFiber* Fiber;
+		~FUnroot() { List.RemoveAll([this](const FFiber* F) { return F == Fiber; }); }
+	} Unroot{ CallFibers, &Call };
+	Call.Stack.SetNum(FMath::Max(Fn.FrameSize, Fn.Arity));
+	for (int32 i = 0; i < Args.Num(); ++i)
+	{
+		if (!Import(Args[i], Call.Stack[i], OutError)) return false;
+	}
+	for (int32 i = Args.Num(); i < Fn.Arity; ++i) Call.Stack[i] = Fn.Defaults[i - Fn.Required];
+
+	const bool bChained = GChain.bActive; // called from a running program: its budget, its depth
+	const int32 Given = bChained ? GChain.Budget : Limits.CallBudget;
+	++GChain.Depth;
+	const FCallChain Outer = GChain;
+	GChain.bActive = false; // this fiber's own host calls set it again, with what's left
+	int32 Left = Given;
+	if (Left > 0) Left = Run<false>(Call, Left, Host);
+	GChain = Outer;
+	--GChain.Depth;
+	if (bChained) GChain.Budget = Left;
+
+	if (!Call.Error.IsEmpty()) { OutError = Call.Error; return false; }
+	if (!Call.bDone)
+	{
+		OutError = Call.bAwaiting || Call.WakeAt > Now
+			? FString::Printf(TEXT("%s() waited, but a function another script calls has to finish right away (make it async and start it with an event instead)"), *Fn.Name.ToString())
+			: FString::Printf(TEXT("%s() ran out of instructions (it used the caller's %d) - is it looping forever?"), *Fn.Name.ToString(), Given);
+		return false;
+	}
+	if (GHostRunner && GHostRunner != this) return GHostRunner->Import(Call.Result, OutResult, OutError); // onto the caller's heap
+	OutResult = MoveTemp(Call.Result);
+	return true;
+}
+
+bool FSwagRunner::Import(const FSwagValue& In, FSwagValue& Out, FString& Error, int32 Depth)
+{
+	if (!In.IsHeap()) { Out = In; return true; } // numbers, text, devices, enums, colors: values, safe anywhere
+	if (In.Array->Owner == this) { Out = In; return true; } // already ours
+	if (In.Type == FSwagValue::EType::Struct)
+	{
+		Error = TEXT("Structs can't go from one script to another yet - pass their fields instead");
+		return false;
+	}
+	if (Depth > 16) { Error = TEXT("This value is nested too deeply to hand to another script"); return false; }
+	TArray<FSwagValue> Items;
+	Items.Reserve(In.Array->Items.Num());
+	for (const FSwagValue& Item : In.Array->Items)
+	{
+		FSwagValue Copy;
+		if (!Import(Item, Copy, Error, Depth + 1)) return false;
+		Items.Add(MoveTemp(Copy));
+	}
+	const int32 Cells = 1 + Items.Num();
+	if (HeapCells + Cells > Limits.MaxHeapCells) CollectGarbage(&Items);
+	if (HeapCells + Cells > Limits.MaxHeapCells) { Error = FString::Printf(TEXT("Out of memory: that script's RAM holds %d values"), Limits.MaxHeapCells); return false; }
+	HeapCells += Cells;
+	FSwagArray* Array = Heap.Add_GetRef(MakeUnique<FSwagArray>()).Get();
+	Array->Owner = this;
+	Array->Items = MoveTemp(Items);
+	Array->bMap = In.Array->bMap;
+	Array->Slots = In.Array->Slots;
+	Out = In.Type == FSwagValue::EType::Map ? FSwagValue::MakeMap(Array) : FSwagValue::MakeArray(Array);
+	return true;
+}
+
+void FSwagRunner::ListenedDevices(FName Event, TArray<FSwagValue>& Out) const
+{
+	for (const FSwagHandler& H : Program->Handlers)
+	{
+		if (H.Event == Event && H.Global != INDEX_NONE && Globals[H.Global].Type == FSwagValue::EType::Device) Out.Add(Globals[H.Global]);
+	}
 }
 
 bool FSwagRunner::IsListening() const
@@ -187,6 +365,7 @@ void FSwagRunner::StartSystemHandlers(FName Event)
 
 void FSwagRunner::Tick(double DeltaSeconds, int32 Budget, ISwagHost& Host)
 {
+	const FDescribeScope Describing(Host);
 	Now += DeltaSeconds;
 	LastDelta = DeltaSeconds;
 	++Frame;
@@ -199,7 +378,7 @@ void FSwagRunner::Tick(double DeltaSeconds, int32 Budget, ISwagHost& Host)
 		StartSystemHandlers(SwagEvents::Tick);
 		for (FFiber& F : Fibers) // await tick
 		{
-			if (F.bAwaiting && F.AwaitDevice.IsNone() && F.AwaitEvent == SwagEvents::Tick) F.bAwaiting = false;
+			if (F.bAwaiting && F.AwaitDevice.IsNull() && F.AwaitEvent == SwagEvents::Tick) F.bAwaiting = false;
 		}
 	}
 
@@ -335,6 +514,7 @@ FSwagArray* FSwagRunner::NewArray(TArray<FSwagValue>&& Items, FFiber& F, const F
 	}
 	HeapCells += Cells;
 	FSwagArray* Array = Heap.Add_GetRef(MakeUnique<FSwagArray>()).Get();
+	Array->Owner = this;
 	Array->Items = MoveTemp(Items);
 	return Array;
 }
@@ -358,6 +538,7 @@ void FSwagRunner::CollectGarbage(const TArray<FSwagValue>* ExtraRoots)
 	for (const FSwagValue& V : Globals) Visit(V);
 	for (const FFiber& F : Fibers) VisitFiber(F);
 	for (const FFiber& F : Pending) VisitFiber(F);
+	for (const FFiber* F : CallFibers) VisitFiber(*F);
 	if (ExtraRoots)
 	{
 		for (const FSwagValue& V : *ExtraRoots) Visit(V);
@@ -379,17 +560,20 @@ void FSwagRunner::CollectGarbage(const TArray<FSwagValue>* ExtraRoots)
 	});
 }
 
-namespace
-{
-	thread_local FSwagRunner* GHostRunner = nullptr; // whose host call is running on this thread (SwagHeap)
-}
 
-bool FSwagRunner::CallHost(ISwagHost& Host, FName Device, FName Method, TConstArrayView<FSwagValue> Args, FSwagValue& Out, FString& Error)
+FSwagRunner::FHostResult FSwagRunner::CallHost(ISwagHost& Host, const FSwagValue& Device, FName Method, TConstArrayView<FSwagValue> Args,
+	FSwagValue& Out, FString& Error, int32 Budget)
 {
 	FSwagRunner* const Outer = GHostRunner;
+	const FCallChain Chain = GChain;
 	GHostRunner = this;
+	GChain.Budget = Budget; // a Call into another program from inside this host call spends it
+	GChain.bActive = true;
 	bHostOutOfMemory = false;
-	bool bOk = Host.CallMethod(Device, Method, Args, Out, Error);
+	bool bOk = Device.IsHandle() ? Host.CallHandle(Device.Bits, Method, Args, Out, Error) : Host.CallMethod(Device.GetName(), Method, Args, Out, Error);
+	const int32 Left = GChain.Budget;
+	GChain.Budget = Chain.Budget;
+	GChain.bActive = Chain.bActive;
 	GHostRunner = Outer;
 	HostPins.Reset(); // the result is about to go in a register, which roots it from here on
 	if (bOk && bHostOutOfMemory)
@@ -397,7 +581,7 @@ bool FSwagRunner::CallHost(ISwagHost& Host, FName Device, FName Method, TConstAr
 		Error = FString::Printf(TEXT("Out of memory: this PC's RAM holds %d values"), Limits.MaxHeapCells);
 		bOk = false;
 	}
-	return bOk;
+	return { bOk, Left };
 }
 
 FSwagArray* FSwagRunner::HostAlloc(TArray<FSwagValue>&& Items)
@@ -411,6 +595,7 @@ FSwagArray* FSwagRunner::HostAlloc(TArray<FSwagValue>&& Items)
 	}
 	HeapCells += Cells;
 	FSwagArray* Array = Heap.Add_GetRef(MakeUnique<FSwagArray>()).Get();
+	Array->Owner = this;
 	Array->Items = MoveTemp(Items);
 	HostPins.Add(FSwagValue::MakeArray(Array)); // a root until the call returns (the GC only follows Items)
 	return Array;
@@ -491,8 +676,14 @@ FString FSwagRunner::StackTrace(const FFiber& F) const
 
 void FSwagRunner::Fail(FFiber& F, const FSwagInstr& I, const FString& Message, ISwagHost& Host)
 {
-	if (bFailed) return;
 	F.Pc = static_cast<int32>(&I - Program->Code.GetData()) + 1; // just past I, as if it had run: what StackTrace expects
+	if (F.bCall) // the caller gets the error (with this program's part of the stack); this program keeps running
+	{
+		if (F.Error.IsEmpty()) F.Error = Message + StackTrace(F);
+		F.bDone = true;
+		return;
+	}
+	if (bFailed) return;
 	bFailed = true;
 	F.bDone = true;
 	Host.RuntimeError({ { I.Line, 0, 0 }, Message + StackTrace(F) });
@@ -606,8 +797,8 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			if (Cond.B == (I.C != 0)) Ip = Code + I.A;
 			break;
 		}
-		case ESwagOp::JumpIfNull:    if (R[I.B].IsNull()) Ip = Code + I.A; break;
-		case ESwagOp::JumpIfNotNull: if (!R[I.B].IsNull()) Ip = Code + I.A; break;
+		case ESwagOp::JumpIfNull:    if (Missing(R[I.B], Host)) Ip = Code + I.A; break;   // an entity that's gone counts as missing
+		case ESwagOp::JumpIfNotNull: if (!Missing(R[I.B], Host)) Ip = Code + I.A; break;
 
 		// Compare and jump in one: `while n < 10` is one of these per round.
 		case ESwagOp::LtJump: case ESwagOp::LeJump: case ESwagOp::GtJump: case ESwagOp::GeJump:
@@ -735,7 +926,7 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			{
 				const int32 Field = Target.Array->Struct->FieldIndex(Member);
 				if (Field == INDEX_NONE) { Fail(F, I, NoFieldMessage(*Target.Array->Struct, Member), Host); break; }
-				Target.Array->Items[Field] = Value;
+				Target.Array->Items[Field] = FSwagValue(Value);
 				break;
 			}
 			if (Target.Type == EType::Device)
@@ -743,8 +934,12 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 				FSwagValue Ignored;
 				FString Error;
 				const FName Setter(*(TEXT("Set") + Member.ToString()));
-				const FSwagValue Arg = Value; // a copy: the host may cause a call that moves the stack
-				if (!CallHost(Host, Target.GetName(), Setter, TConstArrayView<FSwagValue>(&Arg, 1), Ignored, Error)) Fail(F, I, Error, Host);
+				const FSwagValue Arg = Value; // copies: the host may cause a call that moves the stack
+				const FSwagValue Device = Target;
+				const FHostResult Done = CallHost(Host, Device, Setter, TConstArrayView<FSwagValue>(&Arg, 1), Ignored, Error, Budget);
+				Budget = Done.Budget;
+				R = S.GetData() + F.Base;
+				if (!Done.bOk) Fail(F, I, Error, Host);
 				break;
 			}
 			Fail(F, I, Target.IsNull()
@@ -843,8 +1038,9 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 		}
 		case ESwagOp::Return:
 		{
-			if (F.Frames.IsEmpty()) // a spell or handler finishing
+			if (F.Frames.IsEmpty()) // a spell or handler finishing - or a Call, which hands back the result
 			{
+				if (F.bCall) F.Result = RK(I.A);
 				F.bDone = true;
 				break;
 			}
@@ -885,8 +1081,11 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 			}
 			FSwagValue Result;
 			FString Error;
-			const FName Device = Target.GetName();
-			if (!CallHost(Host, Device, Method, TConstArrayView<FSwagValue>(R + I.A + 1, I.C), Result, Error))
+			const FSwagValue Device = Target; // a copy: a call into this same program (me.open) may grow the stack
+			const FHostResult Done = CallHost(Host, Device, Method, TConstArrayView<FSwagValue>(R + I.A + 1, I.C), Result, Error, Budget);
+			Budget = Done.Budget;
+			R = S.GetData() + F.Base;
+			if (!Done.bOk)
 			{
 				Fail(F, I, Error, Host);
 				break;
@@ -901,18 +1100,33 @@ int32 FSwagRunner::Run(FFiber& F, int32 Budget, ISwagHost& Host)
 
 		case ESwagOp::AwaitEvent:
 		{
-			FName AwaitDevice = NAME_None; // B < 0: the computer's own event (await tick)
+			FSwagValue AwaitDevice; // B < 0: the computer's own event (await tick)
 			if (I.B >= 0)
 			{
 				const FSwagValue& Device = R[I.B];
 				if (Device.Type != EType::Device) { Fail(F, I, FString::Printf(TEXT("await needs a device event, but this is %s"), *Device.Described()), Host); break; }
-				AwaitDevice = Device.GetName();
+				AwaitDevice = Device;
 			}
 			F.bAwaiting = true;
-			F.AwaitDevice = AwaitDevice;
+			F.AwaitDevice = MoveTemp(AwaitDevice);
 			F.AwaitEvent = P.Names[I.A];
 			F.Pc = static_cast<int32>(Ip - Code);
 			return Budget; // yield until Emit wakes us
+		}
+
+		case ESwagOp::EmitEvent:
+		{
+			if (Me.Type != EType::Device) { Fail(F, I, TEXT("Only a script running on something can emit events (this one has no me)"), Host); break; }
+			TArray<FSwagValue> Values; // copies: listeners may grow this stack
+			for (int32 a = 0; a < I.C; ++a) Values.Add(R[I.B + a]);
+			FString Error;
+			FSwagRunner* const Outer = GHostRunner;
+			GHostRunner = this;
+			const bool bOk = Host.EmitEvent(Me, P.Names[I.A], TConstArrayView<FSwagValue>(Values.GetData(), Values.Num()), Error);
+			GHostRunner = Outer;
+			R = S.GetData() + F.Base;
+			if (!bOk) Fail(F, I, Error, Host);
+			break;
 		}
 		}
 	}
@@ -1206,10 +1420,14 @@ bool FSwagRunner::Builtin(FFiber& F, const FSwagInstr& I, ISwagHost& Host)
 		break;
 	case ESwagBuiltin::Find:
 		if (!Expect(0, EType::String, TEXT("a device name in quotes"))) return true;
-		if (Host.IsDeviceAlive(FName(*Args[0].GetString()))) Result = FSwagValue::MakeDevice(FName(*Args[0].GetString()));
+		{
+			const FString Wanted = Args[0].GetString(); // a copy: the host may grow the stack Args points into
+			Result = Host.FindDevice(Wanted);
+		}
 		break;
 	case ESwagBuiltin::IsValid:
-		Result = FSwagValue::MakeBool(Args[0].Type == EType::Device ? Host.IsDeviceAlive(Args[0].GetName()) : !Args[0].IsNull());
+		Result = FSwagValue::MakeBool(Args[0].IsHandle() ? Host.IsHandleAlive(Args[0].Bits)
+			: Args[0].Type == EType::Device ? Host.IsDeviceAlive(Args[0].GetName()) : !Args[0].IsNull());
 		break;
 	case ESwagBuiltin::Add:
 		if (Args[0].Type == EType::Map) { Fail(F, I, TEXT("Maps don't use add - set a key instead: stock[\"gold\"] = 10"), Host); return true; }

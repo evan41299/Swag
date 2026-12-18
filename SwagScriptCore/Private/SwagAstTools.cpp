@@ -28,6 +28,20 @@ const TCHAR* Symbol(ESwagAssignOp Op)
 	}
 }
 
+FString ParamList(const TArray<FSwagParam>& List)
+{
+	TArray<FString> Params;
+	for (const FSwagParam& P : List) Params.Add(P.Type.IsSet() ? P.Type.ToString() + TEXT(" ") + P.Name : P.Name);
+	return FString::Join(Params, TEXT(", "));
+}
+
+FString HandlerLabel(const FSwagWhenStmt& W)
+{
+	FString Label = W.Device.IsEmpty() ? TEXT("when ") + W.Event : FString::Printf(TEXT("when %s.%s"), *W.Device, *W.Event);
+	if (W.bParams) Label += TEXT("(") + ParamList(W.Params) + TEXT(")");
+	return Label;
+}
+
 FString Signature(const FSwagFnStmt& Fn)
 {
 	TArray<FString> Params;
@@ -137,8 +151,21 @@ public:
 		case ESwagStmt::When:
 		{
 			const FSwagWhenStmt& W = SwagCast<FSwagWhenStmt>(*S);
-			Line(D, W.Device.IsEmpty() ? TEXT("when ") + W.Event : FString::Printf(TEXT("when %s.%s"), *W.Device, *W.Event));
+			Line(D, HandlerLabel(W));
 			Stmt(W.Body.Get(), D + 1);
+			break;
+		}
+		case ESwagStmt::Event:
+		{
+			const FSwagEventStmt& E = SwagCast<FSwagEventStmt>(*S);
+			Line(D, FString::Printf(TEXT("event %s(%s)"), *E.Name, *ParamList(E.Params)));
+			break;
+		}
+		case ESwagStmt::Emit:
+		{
+			const FSwagEmitStmt& E = SwagCast<FSwagEmitStmt>(*S);
+			Line(D, TEXT("emit ") + E.Event);
+			for (const FSwagExprPtr& A : E.Args) Expr(A.Get(), D + 1);
 			break;
 		}
 		case ESwagStmt::Enum:
@@ -327,7 +354,13 @@ TArray<FSwagSymbol> Swag::Outline(const FSwagAst& Ast)
 		case ESwagStmt::When:
 		{
 			const FSwagWhenStmt& W = SwagCast<FSwagWhenStmt>(*S);
-			Out.Add({ EKind::Handler, W.Device.IsEmpty() ? TEXT("when ") + W.Event : FString::Printf(TEXT("when %s.%s"), *W.Device, *W.Event), W.Span });
+			Out.Add({ EKind::Handler, HandlerLabel(W), W.Span });
+			break;
+		}
+		case ESwagStmt::Event:
+		{
+			const FSwagEventStmt& E = SwagCast<FSwagEventStmt>(*S);
+			Out.Add({ EKind::Event, FString::Printf(TEXT("event %s(%s)"), *E.Name, *ParamList(E.Params)), S->Span });
 			break;
 		}
 		case ESwagStmt::Enum:

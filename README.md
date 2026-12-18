@@ -7,8 +7,8 @@ fiber VM in about 8,000 lines of C++20, with no dependencies.
 when tick
     me.turn(90 * deltaTime)
 
-when me.hit
-    print "ouch, {me.lastHit}"
+when me.hit(other)
+    print "ouch, {other}"
     me.destroy
 ```
 

@@ -29,6 +29,11 @@ engine's own module, not here.
 | `ISwagHost` | `SwagVM.h` | The VM while running: device calls, `print`, runtime errors. |
 | `ISwagFileSystem` | `SwagFileSystem.h` | `import`, and anything that reads or writes files. |
 
+Only the first few functions of each are required. The rest have defaults and add features when a game wants
+them: handle devices (`CallHandle`, `IsHandleAlive`, `DescribeHandle`: devices known by number, like entities),
+`find` by name (`FindDevice`), events scripts announce (`EmitEvent`), typed handler filters (`IsDeviceOfType`),
+and type checking of devices (`DescribeType`, `DeviceType`, `SelfType`, `HasClosedTypes`).
+
 Unreal implements the first two in `USwagScriptSubsystem`, reading Blueprint functions by reflection.
 An engine without reflection fills an `FSwagNativeDevices` table (`SwagBindings.h`) with C++ lambdas: it is an
 `ISwagSchema` already, and its `Call` is what `ISwagHost::CallMethod` forwards to.
@@ -38,7 +43,10 @@ An engine without reflection fills an `FSwagNativeDevices` table (`SwagBindings.
 `FSwagRunner` runs one compiled program. Call `Tick(DeltaSeconds, Budget, Host)` once a frame.
 
 - The top-level code runs first. `on begin` starts once it has finished; `when tick` the frame after that.
-- `Emit(Device, Event)` starts `when device.event` handlers and wakes `await`s.
+- `Emit(Device, Event)` starts `when device.event` handlers and wakes `await`s. `Emit(Device, Event, Args, Host)`
+  does it for any device with the event's values (handlers declared `when me.hit(other)` get them).
+- `Call(Function, Args, Result, Error, Host)` runs one of the program's exported functions to the end, now: how
+  another script's `door.open(me)` reaches this one (the host forwards `CallHandle` to it).
 - `GetActiveLines` says which line each fiber is on (for a running-line highlight).
 - `SetStepLines(true)` runs one source line per fiber per `Tick` (slow motion, stepping).
 - A device call can hand back a collection: inside `CallMethod`, `SwagHeap::NewArray(items)` and

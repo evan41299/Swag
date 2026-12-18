@@ -127,10 +127,27 @@ ESwagOp ToOp(ESwagAssignOp Op)
 	}
 }
 
+/** A written parameter as a description: its name, its type as text ("int", "Door", "any") and its value type. */
+	FSwagParamInfo ParamInfo(const FSwagParam& Param)
+{
+	FSwagParamInfo Info;
+	Info.Name = FName(*Param.Name);
+	Info.TypeName = Param.Type.IsUntyped() ? FString(TEXT("any")) : Param.Type.ToString();
+	if (!Param.Type.IsUntyped() && Param.Type.ArrayDims == 0 && !Param.Type.IsMap())
+	{
+		static const TPair<const TCHAR*, FSwagValue::EType> Prims[] = {
+			{ TEXT("int"), FSwagValue::EType::Int }, { TEXT("float"), FSwagValue::EType::Float }, { TEXT("bool"), FSwagValue::EType::Bool },
+			{ TEXT("string"), FSwagValue::EType::String }, { TEXT("color"), FSwagValue::EType::Color },
+		};
+		for (const auto& P : Prims) if (Param.Type.Name.Equals(P.Key, ESearchCase::IgnoreCase)) Info.Type = P.Value;
+	}
+	return Info;
+}
+
 bool IsDeclaration(ESwagStmt Kind)
 {
 	return Kind == ESwagStmt::Fn || Kind == ESwagStmt::When || Kind == ESwagStmt::Enum
-		|| Kind == ESwagStmt::Import || Kind == ESwagStmt::Struct;
+		|| Kind == ESwagStmt::Import || Kind == ESwagStmt::Struct || Kind == ESwagStmt::Event;
 }
 
 /** Plain values allowed as parameter defaults: 3, -1.5, "hi", true, null */
@@ -471,6 +488,8 @@ private:
 	TArray<FString> LoadStack;                  // files being loaded right now, for circular-import errors
 	int32 Cur = 0;                              // the module being compiled
 	TArray<FStructInfo> StructInfos;            // parallel to P->Structs
+	TMap<FString, const FSwagEventStmt*> Events; // this script's own events (event opened(...))
+	TMap<FString, TSharedPtr<FSwagTypeInfo>> TypeInfos; // TypeInfoOf's answers (null: the game doesn't know it)
 
 	/** An enclosing loop, for break/continue. Their jumps are filled in once the loop knows where those go. */
 	struct FLoop
@@ -635,10 +654,29 @@ private:
 			case ESwagStmt::Struct:
 				DeclareStruct(SwagCast<FSwagStructStmt>(S));
 				break;
+			case ESwagStmt::Event:
+				DeclareEvent(SwagCast<FSwagEventStmt>(S));
+				break;
 			default:
 				break;
 			}
 		}
+	}
+
+	/** event opened(Entity by): the main file only (a library has no device of its own to announce things). */
+	void DeclareEvent(const FSwagEventStmt& E)
+	{
+		if (InLibrary()) { Error(E.Span, TEXT("Libraries can't declare events - declare them in the script whose device announces them")); return; }
+		if (Events.Contains(E.Name)) { Error(E.Span, FString::Printf(TEXT("There's already an event called '%s'"), *E.Name)); return; }
+		TSet<FString> Seen;
+		for (const FSwagParam& Param : E.Params)
+		{
+			if (Param.Default) Error(Param.Span, TEXT("An event's values can't have defaults - every emit gives them all"));
+			if (Seen.Contains(Param.Name)) Error(Param.Span, FString::Printf(TEXT("event %s has two values called '%s'"), *E.Name, *Param.Name));
+			Seen.Add(Param.Name);
+			CheckKnownType(Param.Type, Param.Span);
+		}
+		Events.Add(E.Name, &E);
 	}
 
 	/** Structs share their name space with functions: Plant("fern") makes one, so a function can't also be called Plant. */
@@ -989,6 +1027,9 @@ private:
 			case ESwagStmt::When:
 				Error(S->Span, TEXT("Libraries can't have when handlers - only functions, structs and enums"));
 				break;
+			case ESwagStmt::Event:
+				Error(S->Span, TEXT("Libraries can't declare events - declare them in the script whose device announces them"));
+				break;
 			default:
 				Error(S->Span, TEXT("Libraries only hold functions, structs and enums - code outside a function would run when the library loads, and libraries don't do that"));
 				break;
@@ -1013,31 +1054,70 @@ private:
 	 */
 	void DeclareArg(const FSwagVarStmt& V)
 	{
-		if (!V.Init) return; // the parser already asked for a default
-		FSwagValue Default;
-		if (!ConstantValue(*V.Init, Default) || Default.Type == FSwagValue::EType::Null)
+		if (!V.Init && !V.Type.IsSet()) return; // the parser already asked for a type or a default
+		const FType Declared = V.Type.IsUntyped() ? FType::Dyn() : TypeFromRef(V.Type);
+		FSwagArgSpec Spec;
+		Spec.Name = FName(*V.Name);
+
+		if (Declared.Is(FType::EKind::Device)) // arg Door door / arg Entity target: picked in the editor, null until then
 		{
-			Error(V.Init->Span, TEXT("An arg's default must be a plain value, like 0, 2.5, \"red\", true or a color"));
-			return;
+			CheckKnownType(V.Type, V.Span);
+			FSwagValue Default;
+			if (V.Init && (!ConstantValue(*V.Init, Default) || !Default.IsNull()))
+			{
+				Error(V.Init->Span, FString::Printf(TEXT("A device arg starts as null - leave the default out: arg %s %s"), *V.Type.ToString(), *V.Name));
+				return;
+			}
+			Spec.Type = FSwagValue::EType::Device;
+			if (!Declared.Name.IsEmpty()) Spec.TypeName = FName(*Declared.Name);
 		}
-		const FSwagValue::EType Wanted = V.Type.IsUntyped() ? Default.Type : ArgType(V.Type);
-		if (Wanted == FSwagValue::EType::Null || (V.Type.IsUntyped() && ArgType(Default) == FSwagValue::EType::Null))
+		else
 		{
-			Error(V.Span, FString::Printf(TEXT("Args can be int, float, string, bool or color - '%s' isn't one of those"),
-				V.Type.IsUntyped() ? Default.TypeName() : *V.Type.ToString()));
-			return;
-		}
-		if (Wanted == FSwagValue::EType::Float && Default.Type == FSwagValue::EType::Int) Default = FSwagValue::MakeFloat(static_cast<double>(Default.I)); // float x = 1
-		if (Default.Type != Wanted)
-		{
-			Error(V.Init->Span, FString::Printf(TEXT("'%s' is %s, but its default is %s"), *V.Name, *V.Type.ToString(), *Default.Described()));
-			return;
+			FSwagValue Default;
+			if (V.Init)
+			{
+				if (!ConstantValue(*V.Init, Default) || Default.Type == FSwagValue::EType::Null)
+				{
+					Error(V.Init->Span, TEXT("An arg's default must be a plain value, like 0, 2.5, \"red\", true or a color"));
+					return;
+				}
+			}
+			else
+			{
+				Default = DefaultValue(V.Type); // arg int count: 0
+				if (Default.IsNull() && V.Type.Name.Equals(TEXT("string"), ESearchCase::IgnoreCase) && V.Type.ArrayDims == 0) Default = FSwagValue::MakeString(FString());
+			}
+			const FSwagValue::EType Wanted = V.Type.IsUntyped() ? Default.Type : ArgType(V.Type);
+			if (Wanted == FSwagValue::EType::Null || (V.Type.IsUntyped() && ArgType(Default) == FSwagValue::EType::Null))
+			{
+				Error(V.Span, FString::Printf(TEXT("Args can be int, float, string, bool, color or a device type - '%s' isn't one of those"),
+					V.Type.IsUntyped() ? Default.TypeName() : *V.Type.ToString()));
+				return;
+			}
+			if (Wanted == FSwagValue::EType::Float && Default.Type == FSwagValue::EType::Int) Default = FSwagValue::MakeFloat(static_cast<double>(Default.I)); // float x = 1
+			if (Default.Type != Wanted)
+			{
+				Error(V.Init ? V.Init->Span : V.Span, FString::Printf(TEXT("'%s' is %s, but its default is %s"), *V.Name, *V.Type.ToString(), *Default.Described()));
+				return;
+			}
+			Spec.Default = Default;
+			Spec.Type = Wanted;
 		}
 		if (P->Args.ContainsByPredicate([&V](const FSwagArgSpec& A) { return A.Name == FName(*V.Name); })) return; // DeclareGlobal already said
 		FGlobal& G = Globals.FindChecked(V.Name);
-		G.Type = TypeOfValue(Default); // the runner converts what it's given to exactly this type
+		if (Spec.Type == FSwagValue::EType::Device)
+		{
+			G.Type = Declared;
+			G.Type.bNullable = true;
+			G.Type.bExact = false;
+		}
+		else
+		{
+			G.Type = TypeOfValue(Spec.Default); // the runner converts what it's given to exactly this type
+		}
 		G.bTypeSet = true;
-		P->Args.Add({ FName(*V.Name), G.Slot, Default });
+		Spec.Global = G.Slot;
+		P->Args.Add(MoveTemp(Spec));
 	}
 
 	/** The value type an arg's written type stands for; Null if args can't be that type. */
@@ -1095,6 +1175,8 @@ private:
 		F.Name = FName(*Name);
 		{
 			const FSwagFnStmt& Fn = SwagCast<FSwagFnStmt>(S);
+			F.bExported = Cur == 0 && !Name.StartsWith(TEXT("_")); // the main file's: other scripts may call it on this device
+			F.bAsync = Fn.bAsync;
 			F.Arity = Fn.Params.Num();
 			F.Required = F.Arity;
 			for (int32 i = 0; i < Fn.Params.Num(); ++i)
@@ -1144,22 +1226,211 @@ private:
 	{
 		if (W.Device.IsEmpty())
 		{
+			if (!W.Params.IsEmpty()) Error(W.DeviceSpan, FString::Printf(TEXT("'%s' has no values to take - write: when %s"), *W.Event, *W.Event));
 			SystemHandler(W);
 			return;
 		}
-		if (FName(*W.Device) != SwagEvents::MeDevice && !IsDeviceName(W.Device)) // `me` is bound when the program runs
+		FSwagHandler H;
+		H.Device = FName(*W.Device);
+		H.Event = FName(*W.Event);
+
+		// What the device announces, when the compiler can know: me (this script's own events and its type's),
+		// a variable with a device type (arg Door door), or a named device whose type the game gives.
+		TArray<FSwagEventInfo> Known;
+		bool bKnown = false;
+		if (H.Device == SwagEvents::MeDevice)
+		{
+			for (const TPair<FString, const FSwagEventStmt*>& E : Events) Known.Add(EventInfoOf(*E.Value));
+			const FName Self = Schema.SelfType();
+			if (const FSwagTypeInfo* Info = Self.IsNone() ? nullptr : TypeInfoOf(Self.ToString()))
+			{
+				Known.Append(Info->Events);
+				bKnown = true;
+			}
+		}
+		else if (FGlobal* G = InLibrary() ? nullptr : Globals.Find(W.Device))
+		{
+			H.Global = G->Slot; // the variable's value when the event comes, so it can change
+			G->bRead = true;
+			if (G->bTypeSet && !G->Type.IsDynamic() && !G->Type.Is(FType::EKind::Device) && !G->Type.Is(FType::EKind::Null))
+			{
+				Error(W.DeviceSpan, FString::Printf(TEXT("'%s' is %s, not a device, so it has no events"), *W.Device, *G->Type.Described()));
+			}
+			else if (const FSwagTypeInfo* Info = G->bTypeSet && G->Type.Is(FType::EKind::Device) && !G->Type.Name.IsEmpty() ? TypeInfoOf(G->Type.Name) : nullptr)
+			{
+				Known = Info->Events;
+				bKnown = true;
+			}
+		}
+		else if (IsDeviceName(W.Device))
+		{
+			const FName Type = Schema.DeviceType(H.Device);
+			if (const FSwagTypeInfo* Info = Type.IsNone() ? nullptr : TypeInfoOf(Type.ToString()))
+			{
+				Known = Info->Events;
+				bKnown = true;
+			}
+		}
+		else
 		{
 			TArray<FName> Devices;
 			Schema.DeviceNames(Devices);
-			Error(W.DeviceSpan, FString::Printf(TEXT("There's no device called '%s' in the room%s"), *W.Device, *DidYouMean(W.Device, ToStrings(Devices))));
+			TArray<FString> Candidates = ToStrings(Devices);
+			for (const TPair<FString, FGlobal>& Global : Globals) Candidates.Add(Global.Key);
+			Error(W.DeviceSpan, FString::Printf(TEXT("There's no device or variable called '%s'%s%s"), *W.Device, *DidYouMean(W.Device, Candidates), *ReachHint(W.Device)));
 		}
-		const int32 Index = P->Handlers.Add({ FName(*W.Device), FName(*W.Event), P->Code.Num() });
+
+		const FSwagEventInfo* Event = Known.FindByPredicate([&H](const FSwagEventInfo& E) { return E.Name == H.Event; });
+		if (bKnown && !Event)
+		{
+			TArray<FString> Names;
+			for (const FSwagEventInfo& E : Known) Names.Add(E.Name.ToString());
+			Error(W.DeviceSpan, Names.IsEmpty()
+				? FString::Printf(TEXT("'%s' doesn't announce any events"), *W.Device)
+				: FString::Printf(TEXT("'%s' has no event called '%s'%s (its events: %s)"), *W.Device, *W.Event, *DidYouMean(W.Event, Names), *FString::Join(Names, TEXT(", "))));
+		}
+		if (Event && W.Params.Num() > Event->Params.Num())
+		{
+			Error(W.DeviceSpan, FString::Printf(TEXT("%s.%s gives %d value%s, but this takes %d"), *W.Device, *W.Event,
+				Event->Params.Num(), Event->Params.Num() == 1 ? TEXT("") : TEXT("s"), W.Params.Num()));
+		}
+
+		const int32 Index = P->Handlers.Add(MoveTemp(H));
+		P->Handlers[Index].Entry = P->Code.Num();
 		P->Regions.Add({ P->Code.Num(), FString::Printf(TEXT("when %s.%s"), *W.Device, *W.Event) });
 		BeginFrame(EFrame::Handler, nullptr);
+		for (int32 i = 0; i < W.Params.Num(); ++i) // the event's values are the handler's first registers
+		{
+			const FSwagParam& Param = W.Params[i];
+			if (Param.Default) Error(Param.Span, TEXT("A handler's values can't have defaults - they come from the event"));
+			if (FindLocal(Param.Name) != INDEX_NONE) Error(Param.Span, FString::Printf(TEXT("This handler has two values called '%s'"), *Param.Name));
+			CheckKnownType(Param.Type, Param.Span);
+			const FType Given = Event && Event->Params.IsValidIndex(i) ? InfoType(Event->Params[i].TypeName) : FType::Dyn();
+			FType Type = Given;
+			FName Filter;
+			if (!Param.Type.IsUntyped())
+			{
+				Type = DeclaredType(Param.Type);
+				Type.bExact = false; // checked by the filter (devices) or by the compiler against the event, not at runtime
+				if (Type.Is(FType::EKind::Device) && !Type.Name.IsEmpty()) Filter = FName(*Type.Name); // only runs for these
+				else CheckFits(Type, Given, Param.Span, Quoted(Param.Name));
+			}
+			P->Handlers[Index].Filters.Add(Filter);
+			FLocal& L = Locals.AddDefaulted_GetRef();
+			L.Name = Param.Name;
+			L.Depth = 1;
+			L.Span = Param.Span;
+			L.bWarnUnused = false; // taking a value just to filter on its type is fine
+			L.Type = Type;
+			Alloc();
+		}
+		P->Handlers[Index].Arity = W.Params.Num();
 		for (const FSwagStmtPtr& S : W.Body->Body) Stmt(*S);
 		P->Handlers[Index].FrameSize = FMath::Max(1, MaxTop);
 		EndFrame();
 		Emit(W.Span, ESwagOp::Halt);
+	}
+
+	static FSwagEventInfo EventInfoOf(const FSwagEventStmt& E)
+	{
+		FSwagEventInfo Info;
+		Info.Name = FName(*E.Name);
+		for (const FSwagParam& Param : E.Params) Info.Params.Add(ParamInfo(Param));
+		return Info;
+	}
+
+	/** emit opened(who): one of this script's own events, with a value for each of its parameters. */
+	void EmitStmt(const FSwagEmitStmt& E)
+	{
+		if (InLibrary()) { Error(E.Span, TEXT("Libraries can't emit events - emit from the script that declares them")); return; }
+		const FSwagEventStmt* const* Decl = Events.Find(E.Event);
+		if (!Decl)
+		{
+			TArray<FString> Names;
+			Events.GenerateKeyArray(Names);
+			Error(E.EventSpan, FString::Printf(TEXT("'%s' isn't one of this script's events%s - declare it at the top, like: event %s()"),
+				*E.Event, *DidYouMean(E.Event, Names), *E.Event));
+			return;
+		}
+		const TArray<FSwagParam>& Params = (*Decl)->Params;
+		if (E.Args.Num() != Params.Num()) Error(E.Span, ArityMessage(TEXT("emit ") + E.Event, Params.Num(), Params.Num(), E.Args.Num()));
+		const int32 Mark = Top;
+		const int32 Base = Top;
+		for (int32 i = 0; i < E.Args.Num(); ++i)
+		{
+			const int32 Reg = Alloc();
+			const FType Type = Expr(*E.Args[i], Reg);
+			if (Params.IsValidIndex(i) && !Params[i].Type.IsUntyped())
+			{
+				const FType Wanted = DeclaredType(Params[i].Type);
+				const FString What = FString::Printf(TEXT("%s's '%s'"), *E.Event, *Params[i].Name);
+				CheckFits(Wanted, Type, E.Args[i]->Span, What);
+				Coerce(Wanted, Type, Reg, E.Args[i]->Span, What);
+			}
+		}
+		Emit(E.Span, ESwagOp::EmitEvent, AddName((*Decl)->Name), Base, E.Args.Num());
+		FreeTo(Mark);
+	}
+
+	// ---- device types --------------------------------------------------------------------------
+
+	/** What a device type offers, when the game describes it (ISwagSchema::DescribeType); null if it doesn't. Asked once per name. */
+	const FSwagTypeInfo* TypeInfoOf(const FString& Type)
+	{
+		// Shared pointers: a caller may hold one answer while compiling more code adds others to the map
+		if (const TSharedPtr<FSwagTypeInfo>* Cached = TypeInfos.Find(Type)) return Cached->IsValid() ? &**Cached : nullptr;
+		TSharedRef<FSwagTypeInfo> Info = MakeShared<FSwagTypeInfo>();
+		const bool bKnown = Schema.DescribeType(FName(*Type), *Info);
+		TypeInfos.Add(Type, bKnown ? TSharedPtr<FSwagTypeInfo>(Info) : TSharedPtr<FSwagTypeInfo>());
+		return bKnown ? &*Info : nullptr;
+	}
+
+	/** In a game of typed devices, things in the world aren't names in the code: how to reach one instead. */
+	FString ReachHint(const FString& Name) const
+	{
+		if (!Schema.HasClosedTypes()) return FString();
+		return FString::Printf(TEXT(" (to use something in the world, take it as an arg - arg Entity %s - and pick it in the editor, or look it up: find(\"%s\"))"), *Name, *Name);
+	}
+
+	/** Games that describe every type: an unknown type name is a typo. */
+	void CheckKnownType(const FSwagTypeRef& Ref, const FSwagSpan& Span)
+	{
+		if (Ref.IsUntyped() || !Schema.HasClosedTypes()) return;
+		const FType T = TypeFromRef(Ref);
+		if (T.Kind != FType::EKind::Device || T.Name.IsEmpty() || TypeInfoOf(T.Name)) return;
+		Error(Span, FString::Printf(TEXT("There's no type called '%s' - a script is a type named after its file (door.swag is Door)"), *T.Name));
+	}
+
+	/** A type as a description writes it ("int", "true/false", "text", "Entity", "Door[]", "any", "" for nothing) as a static type. */
+	FType InfoType(const FString& Name) const
+	{
+		using EKind = FType::EKind;
+		if (Name.IsEmpty()) return FType::Of(EKind::Null); // returns nothing
+		FString Base = Name;
+		int32 Dims = 0;
+		while (Base.EndsWith(TEXT("[]"))) { Base = Base.Left(Base.Len() - 2); ++Dims; }
+		FType T;
+		if (Base == TEXT("any") || Base == TEXT("any value") || Base == TEXT("value") || Base == TEXT("unsupported value")) T = FType::Dyn(); // SwagBindings::FriendlyType's words too
+		else if (Base == TEXT("true/false")) T = FType::Of(EKind::Bool, false);
+		else if (Base == TEXT("text")) T = FType::Of(EKind::String, false);
+		else
+		{
+			FSwagTypeRef Ref;
+			Ref.Name = Base;
+			T = TypeFromRef(Ref);
+			T.bExact = false; // from outside: the compiler can't vouch for it
+		}
+		T.Dims = Dims;
+		if (Dims > 0 || !T.IsPrimitive()) T.bNullable = !T.IsDynamic();
+		return T;
+	}
+
+	/** A variable's static type without reading it (for checking a call on it). Null if it isn't a variable or its type is unknown. */
+	const FType* VariableType(const FString& Name) const
+	{
+		if (const int32 Slot = FindLocal(Name); Slot != INDEX_NONE) return &Locals[Slot].Type;
+		const FGlobal* G = InLibrary() ? nullptr : Globals.Find(Name);
+		return G && G->bTypeSet ? &G->Type : nullptr;
 	}
 
 	/** when tick / on begin */
@@ -1230,6 +1501,7 @@ private:
 			break;
 		}
 		case ESwagStmt::Var:     VarStmt(SwagCast<FSwagVarStmt>(S)); break;
+		case ESwagStmt::Emit:    EmitStmt(SwagCast<FSwagEmitStmt>(S)); break;
 		case ESwagStmt::Assign:  AssignStmt(SwagCast<FSwagAssignStmt>(S)); break;
 		case ESwagStmt::If:      IfStmt(SwagCast<FSwagIfStmt>(S)); break;
 		case ESwagStmt::Foreach: ForeachStmt(SwagCast<FSwagForeachStmt>(S)); break;
@@ -1286,8 +1558,8 @@ private:
 			FreeTo(Mark);
 			break;
 		}
-		case ESwagStmt::Fn: case ESwagStmt::When: case ESwagStmt::Enum: case ESwagStmt::Import: case ESwagStmt::Struct:
-			Error(S.Span, TEXT("Functions, when handlers, enums, structs and imports go at the top level of the file, not inside a block"));
+		case ESwagStmt::Fn: case ESwagStmt::When: case ESwagStmt::Enum: case ESwagStmt::Import: case ESwagStmt::Struct: case ESwagStmt::Event:
+			Error(S.Span, TEXT("Functions, when handlers, events, enums, structs and imports go at the top level of the file, not inside a block"));
 			break;
 		}
 	}
@@ -1356,6 +1628,7 @@ private:
 			return;
 		}
 		if (IsDeviceName(V.Name) && !IsVariable(V.Name)) Error(V.Span, FString::Printf(TEXT("'%s' is already the name of a device"), *V.Name));
+		CheckKnownType(V.Type, V.Span);
 
 		const FString What = Quoted(V.Name);
 		if (ScopeDepth == 0)
@@ -2148,8 +2421,8 @@ private:
 			Error(N.Span, FString::Printf(TEXT("Libraries can't use devices by name - take '%s' as a parameter instead, like: void flash(light)"), *N.Name));
 			return FType::Dyn();
 		}
-		Error(N.Span, FString::Printf(TEXT("I don't know what '%s' is - no variable, device or function has that name%s"),
-			*N.Name, *DidYouMean(N.Name, NameCandidates())));
+		Error(N.Span, FString::Printf(TEXT("I don't know what '%s' is - no variable, device or function has that name%s%s"),
+			*N.Name, *DidYouMean(N.Name, NameCandidates()), *ReachHint(N.Name)));
 		return FType::Dyn();
 	}
 
@@ -2180,6 +2453,7 @@ private:
 	{
 		FType Result;
 		if (LibraryMember(M, Dst, Result)) return Result;
+		if (TypedDeviceCall(M, Dst, Result)) return Result;
 		if (M.Target->Kind == ESwagExpr::Name)
 		{
 			const FString& TargetName = SwagCast<FSwagNameExpr>(*M.Target).Name;
@@ -2244,6 +2518,44 @@ private:
 		if (EmitCall(M.Method, M.Span, M.Args, M.Target.Get(), M.bSafe, Dst, &Result, Imported)) return Result;
 		// A struct's field, or a device held in a variable (checked when it runs)
 		return DeviceCall(M, Dst);
+	}
+
+	/**
+	 * door.open(who) / door.isOpen with door a variable of a described device type (arg Door door, Player p):
+	 * checked against what the type offers - the function, how many values, their types and what comes back.
+	 * False if M isn't that (or the type isn't described: then it's checked when it runs, as before).
+	 */
+	bool TypedDeviceCall(const FSwagMethodExpr& M, int32 Dst, FType& OutType)
+	{
+		if (M.Target->Kind != ESwagExpr::Name) return false;
+		const FString& TargetName = SwagCast<FSwagNameExpr>(*M.Target).Name;
+		const FType* Type = VariableType(TargetName);
+		if (!Type || !Type->Is(FType::EKind::Device) || Type->Name.IsEmpty()) return false;
+		const FString TypeName = Type->Name; // a copy: compiling may add locals and move the one Type points at
+		const FSwagTypeInfo* Info = TypeInfoOf(TypeName);
+		if (!Info) return false;
+
+		const FSwagFunctionInfo* Fn = Info->FindFunction(FName(*M.Method));
+		const FString Getter = TEXT("get") + M.Method;
+		const bool bGetter = !Fn && M.Args.IsEmpty() && (Fn = Info->FindFunction(FName(*Getter))) != nullptr; // door.isOpen -> getIsOpen()
+		if (!Fn)
+		{
+			if (Mod().Functions.Contains(M.Method) || Swag::FindBuiltin(M.Method) != INDEX_NONE) return false; // dot-call sugar: open(door)
+			TArray<FString> Known;
+			for (const FSwagFunctionInfo& F : Info->Functions) Known.Add(F.Name.ToString());
+			Error(M.Span, FString::Printf(TEXT("'%s' is a %s, which has no function called '%s'%s"), *TargetName, *TypeName, *M.Method, *DidYouMean(M.Method, Known)));
+			OutType = FType::Dyn();
+			return true;
+		}
+		if (Fn->bAsync)
+		{
+			Error(M.Span, FString::Printf(TEXT("%s() is async (it can wait), so other scripts can't call it - it would have to finish right away"), *Fn->Name.ToString()));
+		}
+		const int32 Max = Fn->Params.Num();
+		const int32 Min = Fn->RequiredParams == INDEX_NONE ? Max : Fn->RequiredParams;
+		if (M.Args.Num() < Min || M.Args.Num() > Max) Error(M.Span, ArityMessage(TargetName + TEXT(".") + Fn->Name.ToString() + TEXT("()"), Min, Max, M.Args.Num()));
+		OutType = DeviceCall(M, Dst, bGetter ? &Getter : nullptr, Fn);
+		return true;
 	}
 
 	/** The one imported library that has a public function Name, for dot-calls. Null if none - or if several (an error). */
@@ -2320,7 +2632,7 @@ private:
 	}
 
 	/** A device's function, or a struct's field (CallMethod does both). */
-	FType DeviceCall(const FSwagMethodExpr& M, int32 Dst, const FString* MethodOverride = nullptr)
+	FType DeviceCall(const FSwagMethodExpr& M, int32 Dst, const FString* MethodOverride = nullptr, const FSwagFunctionInfo* Known = nullptr)
 	{
 		const FString Method = MethodOverride ? *MethodOverride : M.Method;
 		const int32 Base = CallBase(Dst);
@@ -2332,7 +2644,8 @@ private:
 		FSwagFunctionInfo Info;
 		const bool bNamedDevice = M.Target->Kind == ESwagExpr::Name && !IsVariable(SwagCast<FSwagNameExpr>(*M.Target).Name)
 			&& IsDeviceName(SwagCast<FSwagNameExpr>(*M.Target).Name);
-		const bool bDescribed = bNamedDevice && Schema.DescribeMethod(FName(*SwagCast<FSwagNameExpr>(*M.Target).Name), FName(*Method), Info);
+		if (Known) Info = *Known;
+		const bool bDescribed = Known || (bNamedDevice && Schema.DescribeMethod(FName(*SwagCast<FSwagNameExpr>(*M.Target).Name), FName(*Method), Info));
 		if (TargetType.Is(FType::EKind::Struct))
 		{
 			Out = MemberType(TargetType, M.Method, M.Span);
@@ -2349,17 +2662,16 @@ private:
 		}
 		else if (bDescribed)
 		{
-			Out = DeviceValueType(Info.ReturnType);
+			Out = InfoType(Info.ReturnType);
 		}
 
 		for (int32 i = 0; i < M.Args.Num(); ++i)
 		{
 			const FType ArgType = Expr(*M.Args[i], Alloc());
-			if (bDescribed && Info.Params.IsValidIndex(i) && Info.Params[i].Type != FSwagValue::EType::Null)
-			{
-				const FType Wanted = TypeOfRuntime(Info.Params[i].Type);
-				CheckFits(Wanted, ArgType, M.Args[i]->Span, FString::Printf(TEXT("%s's '%s'"), *Method, *Info.Params[i].Name.ToString()));
-			}
+			if (!bDescribed || !Info.Params.IsValidIndex(i)) continue;
+			const FSwagParamInfo& Param = Info.Params[i];
+			const FType Wanted = Param.Type != FSwagValue::EType::Null ? TypeOfRuntime(Param.Type) : Param.TypeName.IsEmpty() ? FType::Dyn() : InfoType(Param.TypeName);
+			if (!Wanted.IsDynamic()) CheckFits(Wanted, ArgType, M.Args[i]->Span, FString::Printf(TEXT("%s's '%s'"), *Method, *Param.Name.ToString()));
 		}
 		Emit(M.Span, ESwagOp::CallMethod, Base, AddName(Method), M.Args.Num());
 		Patch(SafeJump);
@@ -2510,6 +2822,7 @@ private:
 		for (int32 i = 0; i < Fn.Params.Num(); ++i)
 		{
 			const FSwagParam& Param = Fn.Params[i];
+			CheckKnownType(Param.Type, Param.Span);
 			const FType Type = Param.Type.IsUntyped() ? FType::Dyn() : DeclaredType(Param.Type);
 			S.Params.Add(Type);
 			S.ParamNames.Add(Param.Name);
@@ -2521,6 +2834,7 @@ private:
 				if (Type.Is(FType::EKind::Float) && Default.Type == FSwagValue::EType::Int) Default = FSwagValue::MakeFloat(static_cast<double>(Default.I));
 			}
 		}
+		CheckKnownType(Fn.ReturnType, Fn.Span);
 		if (Fn.ReturnType.IsUntyped()) S.Return = FType::Dyn();
 		else if (Fn.ReturnType.IsVoid()) S.Return = FType::Of(FType::EKind::Null);
 		else S.Return = DeclaredType(Fn.ReturnType); // exact for ints and floats: every return is checked
@@ -2650,19 +2964,6 @@ private:
 		{
 			Error(Span, FString::Printf(TEXT("This map's keys are %s, so the key can't be %s"), *KeyType.ToString(), *Key.Described()));
 		}
-	}
-
-	/** The name players see for a device function's value type ("int", "true/false", "text"...), as a type. */
-	static FType DeviceValueType(const FString& Name)
-	{
-		using EKind = FType::EKind;
-		if (Name.IsEmpty()) return FType::Of(EKind::Null); // returns nothing
-		if (Name == TEXT("int")) return FType::Of(EKind::Int, false);
-		if (Name == TEXT("float")) return FType::Of(EKind::Float, false);
-		if (Name == TEXT("true/false") || Name == TEXT("bool")) return FType::Of(EKind::Bool, false);
-		if (Name == TEXT("text") || Name == TEXT("string")) return FType::Of(EKind::String, false);
-		if (Name == TEXT("color")) return FType::Of(EKind::Color, false);
-		return FType::Dyn();
 	}
 
 	static FType TypeOfRuntime(FSwagValue::EType Type)
@@ -2927,10 +3228,41 @@ const FSwagBuiltinInfo& Swag::GetBuiltin(int32 Index)
 	return GBuiltins[Index];
 }
 
+FSwagTypeInfo Swag::Interface(const FSwagAst& Ast)
+{
+	FSwagTypeInfo Out;
+	for (const FSwagStmtPtr& S : Ast.Statements)
+	{
+		if (S->Kind == ESwagStmt::Fn)
+		{
+			const FSwagFnStmt& Fn = SwagCast<FSwagFnStmt>(*S);
+			if (Fn.Name.StartsWith(TEXT("_"))) continue;
+			FSwagFunctionInfo& F = Out.Functions.AddDefaulted_GetRef();
+			F.Name = FName(*Fn.Name);
+			for (const FSwagParam& Param : Fn.Params)
+			{
+				if (Param.Default && F.RequiredParams == INDEX_NONE) F.RequiredParams = F.Params.Num();
+				F.Params.Add(ParamInfo(Param));
+			}
+			F.ReturnType = Fn.ReturnType.IsVoid() ? FString() : Fn.ReturnType.IsUntyped() ? FString(TEXT("any")) : Fn.ReturnType.ToString();
+			F.bAsync = Fn.bAsync;
+		}
+		else if (S->Kind == ESwagStmt::Event)
+		{
+			const FSwagEventStmt& E = SwagCast<FSwagEventStmt>(*S);
+			FSwagEventInfo& Info = Out.Events.AddDefaulted_GetRef();
+			Info.Name = FName(*E.Name);
+			for (const FSwagParam& Param : E.Params) Info.Params.Add(ParamInfo(Param));
+		}
+	}
+	return Out;
+}
+
 FSwagCompileResult Swag::Generate(const FSwagAst& Ast, const ISwagSchema& Schema, const ISwagFileSystem* Files, const FString& FilePath, const FSwagDialect& Dialect)
 {
 	FSwagCompileResult Result;
 	TSharedRef<FSwagProgram> Program = FCodegen(Schema, Result.Diagnostics, Files, Dialect).Run(Ast, FilePath);
+	Program->Interface = Interface(Ast);
 	Result.Diagnostics.StableSort([](const FSwagDiagnostic& A, const FSwagDiagnostic& B)
 	{
 		return A.Span.Line != B.Span.Line ? A.Span.Line < B.Span.Line : A.Span.Col < B.Span.Col;
@@ -2975,7 +3307,7 @@ FString Swag::Disassemble(const FSwagProgram& Program)
 		TEXT("IntToFloat"), TEXT("CheckType"),
 		TEXT("Unwrap"), TEXT("ExpectArray"), TEXT("MakeArray"), TEXT("MakeMap"), TEXT("ForItem"), TEXT("ForPair"), TEXT("MakeStruct"), TEXT("JumpIfField"),
 		TEXT("SetMember"), TEXT("Index"), TEXT("SetIndex"), TEXT("Len"), TEXT("AddInt"), TEXT("AddGlobalInt"),
-		TEXT("Call"), TEXT("Return"), TEXT("CallMethod"), TEXT("CallBuiltin"), TEXT("AwaitEvent"), TEXT("Halt"),
+		TEXT("Call"), TEXT("Return"), TEXT("CallMethod"), TEXT("CallBuiltin"), TEXT("AwaitEvent"), TEXT("EmitEvent"), TEXT("Halt"),
 	};
 	static_assert(sizeof(Names) / sizeof(Names[0]) == static_cast<size_t>(ESwagOp::Halt) + 1, "op names out of sync");
 

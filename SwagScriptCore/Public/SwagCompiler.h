@@ -5,7 +5,45 @@
 #include "SwagFileSystem.h"
 
 struct FSwagAst;
-struct FSwagFunctionInfo; // SwagBindings.h
+
+/** One input of a function: a device's, or one a script offers other scripts. */
+struct FSwagParamInfo
+{
+	FName Name;
+	FString TypeName;                                  // "int", "float", "true/false", "text", "color", a device type ("Entity", "Door"), or "any"
+	FSwagValue::EType Type = FSwagValue::EType::Null;  // what a typed word must become (SwagArgs::ParseWord); Null = any value
+};
+
+/** A function's shape: what to pass, what comes back, and what it does. */
+struct FSwagFunctionInfo
+{
+	FName Name;
+	TArray<FSwagParamInfo> Params;
+	FString ReturnType; // empty = returns nothing; "any" = whatever it returns
+	FString Tooltip;
+	bool bAsync = false; // may wait: can't be called from another script (that call has to finish right away)
+	int32 RequiredParams = INDEX_NONE; // the rest have defaults; INDEX_NONE = every parameter is needed
+};
+
+/** `event opened(Entity by)`: something a device can announce, and the values that come with it. */
+struct FSwagEventInfo
+{
+	FName Name;
+	TArray<FSwagParamInfo> Params;
+};
+
+/**
+ * Everything one type of device offers: functions to call and events to listen to. A script is a type of device
+ * (door.swag is Door): its functions, except _private ones, and the events it declares (Swag::Interface).
+ */
+struct FSwagTypeInfo
+{
+	TArray<FSwagFunctionInfo> Functions;
+	TArray<FSwagEventInfo> Events;
+
+	const FSwagFunctionInfo* FindFunction(FName Name) const { return Functions.FindByPredicate([&Name](const FSwagFunctionInfo& F) { return F.Name == Name; }); }
+	const FSwagEventInfo* FindEvent(FName Name) const { return Events.FindByPredicate([&Name](const FSwagEventInfo& E) { return E.Name == Name; }); }
+};
 
 /**
  * The VM's instructions. Register-based: each function call gets a window of registers on its fiber's stack
@@ -62,6 +100,7 @@ enum class ESwagOp : uint8
 	CallMethod,        // R[A] is a device (or a struct, for a field); R[A+1] .. R[A+C] the arguments; method Names[B]; result in R[A]
 	CallBuiltin,       // R[A] .. R[A+C-1] the arguments of builtin B; result in R[A]
 	AwaitEvent,        // pause until device R[B] emits Names[A] (B < 0: the computer's own event, await tick)
+	EmitEvent,         // `emit Names[A](...)`: me announces it, with R[B] .. R[B+C-1] (ISwagHost::EmitEvent)
 	Halt,
 };
 
@@ -85,10 +124,13 @@ namespace SwagEvents
 
 struct FSwagHandler
 {
-	FName Device; // NAME_None for SwagEvents
+	FName Device; // NAME_None for SwagEvents; SwagEvents::MeDevice for `when me.event`
 	FName Event;
 	int32 Entry = 0;
 	int32 FrameSize = 1; // registers it uses
+	int32 Global = INDEX_NONE; // `when door.opened` with door a variable: Globals[Global] is the device, read when the event comes
+	int32 Arity = 0;           // `when me.hit(other)`: the event's first Arity values go in registers 0..Arity-1
+	TArray<FName> Filters;     // per parameter: a device type (`Player p`) the value must be for the handler to run; None = any
 };
 
 struct FSwagFunction
@@ -99,6 +141,8 @@ struct FSwagFunction
 	int32 Required = 0;            // parameters without a default
 	TArray<FSwagValue> Defaults;   // for parameters Required..Arity-1, filled in at the call site
 	int32 FrameSize = 1;           // registers it uses: its parameters, locals and temporaries
+	bool bExported = false;        // other scripts may call it (FSwagRunner::Call): the main file's, not _private
+	bool bAsync = false;
 };
 
 /** Code range label for call stacks in runtime errors: "blink()", "when lamp.toggled". */
@@ -116,7 +160,9 @@ struct FSwagArgSpec
 {
 	FName Name;
 	int32 Global = INDEX_NONE;
-	FSwagValue Default; // its type is the arg's type: int, float, string, bool or color
+	FSwagValue Default;                              // what it is when it isn't given (null for a device arg)
+	FSwagValue::EType Type = FSwagValue::EType::Null; // int, float, string, bool, color, or Device (`arg Door door`)
+	FName TypeName;                                  // a device arg's type as written: "Door", "Entity"; None = any device
 };
 
 /** Immutable compiled script. Layout: main code, Halt, then each handler body, then each function. */
@@ -131,7 +177,15 @@ struct FSwagProgram
 	TArray<FSwagFunction> Functions;
 	TArray<FSwagRegion> Regions; // sorted by Entry
 	TArray<FSwagStructType> Structs;
+	FSwagTypeInfo Interface;     // what it offers other scripts (Swag::Interface of its tree)
 	int32 MainFrameSize = 1;     // registers the main (top-level) code uses
+
+	/** The exported function called Name (case-insensitive), or INDEX_NONE. */
+	int32 FindExport(FName Name) const
+	{
+		for (int32 i = 0; i < Functions.Num(); ++i) if (Functions[i].bExported && Functions[i].Name == Name) return i;
+		return INDEX_NONE;
+	}
 };
 
 struct FSwagCompileResult
@@ -157,6 +211,17 @@ public:
 	virtual void MethodNames(FName Device, TArray<FName>& Out) const = 0;
 	/** Device.Method's inputs and output, for completion and tools (the compiler doesn't need it). False if unknown. */
 	virtual bool DescribeMethod(FName Device, FName Method, FSwagFunctionInfo& OutInfo) const { return false; }
+
+	// ---- device types. All optional: a game that leaves them out keeps devices unchecked by type. ----
+
+	/** What a device type offers (`arg Door door`, `Entity e`): functions and events. False if the game doesn't know Type. */
+	virtual bool DescribeType(FName Type, FSwagTypeInfo& OutInfo) const { return false; }
+	/** The type of a named device (world -> World), for checking `when world.playerJoined(n)`. None if it has none. */
+	virtual FName DeviceType(FName Device) const { return NAME_None; }
+	/** The type every program's `me` has (besides what the program itself declares). None = unknown. */
+	virtual FName SelfType() const { return NAME_None; }
+	/** True if DescribeType knows every device type there is: then an unknown type name is a mistake. */
+	virtual bool HasClosedTypes() const { return false; }
 };
 
 /** Built-in functions. Any of them can also be called with a dot on its first argument: lights.count, lamp.isValid */
@@ -196,6 +261,12 @@ namespace Swag
 	/** Index into the builtin table, or INDEX_NONE. Case-insensitive. */
 	SWAGSCRIPTCORE_API int32 FindBuiltin(FStringView Name);
 	SWAGSCRIPTCORE_API const FSwagBuiltinInfo& GetBuiltin(int32 Index);
+
+	/**
+	 * What a script offers other scripts, from its tree alone (no compiling, so two scripts can use each other):
+	 * its top-level functions except _private ones, and the events it declares.
+	 */
+	SWAGSCRIPTCORE_API FSwagTypeInfo Interface(const FSwagAst& Ast);
 
 	/** The program's instructions as text, one per line ("12  Add r2, r0, k3   ; line 4"). For tools and the curious. */
 	SWAGSCRIPTCORE_API FString Disassemble(const FSwagProgram& Program);

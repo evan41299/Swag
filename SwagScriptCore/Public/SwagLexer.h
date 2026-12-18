@@ -18,7 +18,7 @@ enum class ESwagTok : uint8
 	Ident, Int, Float, String, True, False, Null, Me,
 	// Keywords
 	If, Else, While, Repeat, Until, Break, Continue, Foreach, In, Return, Is, Are, Then, Do,
-	Arg, When, Await, Enum, Async, Fn, Import, Include, As, Struct,
+	Arg, When, Await, Enum, Async, Fn, Import, Include, As, Struct, Event, Emit,
 	Eof
 };
 

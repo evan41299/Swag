@@ -23,7 +23,8 @@ const TMap<FString, ESwagTok>& Keywords()
 		{ TEXT("struct"), ESwagTok::Struct },   { TEXT("repeat"), ESwagTok::Repeat },
 		{ TEXT("break"), ESwagTok::Break },     { TEXT("continue"), ESwagTok::Continue },
 		{ TEXT("fn"), ESwagTok::Fn },           { TEXT("function"), ESwagTok::Fn },
-		{ TEXT("until"), ESwagTok::Until }
+		{ TEXT("until"), ESwagTok::Until },     { TEXT("event"), ESwagTok::Event },
+		{ TEXT("emit"), ESwagTok::Emit }
 	};
 	return Map;
 }
